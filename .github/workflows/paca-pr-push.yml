@@ -10,21 +10,19 @@ on:
   issue_comment:
     types: [created]
 
+# Der Workflow liest nur PR-Metadaten; kein Zugriff auf den Repo-Inhalt noetig.
 permissions:
-  contents: read
   pull-requests: read
 
 jobs:
   notify-paca:
-    # Nur echte PR-Ereignisse; Antworten der Paca-Bots werden ignoriert (Anti-Loop),
-    # Fork-PRs erhalten keine Repository-Secrets und werden uebersprungen.
+    # Nur echte PR-Ereignisse; Antworten der Paca-Bots werden ignoriert (Anti-Loop).
     if: |
-      (github.event.pull_request == null || github.event.pull_request.head.repo.fork != true) &&
-      ((github.event_name == 'pull_request_review' &&
+      (github.event_name == 'pull_request_review' &&
         !(github.event.review.user.type == 'Bot' && startsWith(github.event.review.user.login, 'paca-agents'))) ||
-       ((github.event_name == 'pull_request_review_comment' || github.event_name == 'issue_comment') &&
+      ((github.event_name == 'pull_request_review_comment' || github.event_name == 'issue_comment') &&
         (github.event.pull_request != null || github.event.issue.pull_request != null) &&
-        !(github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.user.login, 'paca-agents'))))
+        !(github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.user.login, 'paca-agents')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Job-Concurrency statt Workflow-Concurrency: nur Laeufe, die das Gate passieren,
@@ -35,6 +33,7 @@ jobs:
     steps:
       - name: Require a Paca task reference
         id: gate
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -44,6 +43,12 @@ jobs:
         run: |
           set -euo pipefail
           pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          # Fork-PRs erhalten keine Repository-Secrets; das Ereignis selbst kennt bei
+          # issue_comment kein head-Repo, deshalb wird der PR-Objektzustand geprueft.
+          if [ "$(jq -r '.head.repo.fork // false' <<<"$pr")" = "true" ]; then
+            echo "::notice::Fork-PR #$PR_NUMBER - Push uebersprungen."
+            exit 0
+          fi
           ref=$(jq -r '.head.ref' <<<"$pr")
           title=$(jq -r '.title' <<<"$pr")
           key=$(printf '%s\n%s\n' "$ref" "$title" | grep -Eo "$TASK_REGEX" | head -n 1 || true)
@@ -55,6 +60,7 @@ jobs:
 
       - name: Trigger Paca automation
         if: steps.gate.outputs.task_key != ''
+        shell: bash
         env:
           PACA_WEBHOOK_URL: ${{ secrets.PACA_PR_PUSH_WEBHOOK_URL }}
           PACA_WEBHOOK_TOKEN: ${{ secrets.PACA_PR_PUSH_WEBHOOK_TOKEN }}
