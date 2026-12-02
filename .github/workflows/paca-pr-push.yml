@@ -14,20 +14,24 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: paca-pr-push-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   notify-paca:
-    # Nur echte PR-Ereignisse; reine Issues und Antworten der Paca-Bots ignorieren (Anti-Loop).
+    # Nur echte PR-Ereignisse; Antworten der Paca-Bots werden ignoriert (Anti-Loop),
+    # Fork-PRs erhalten keine Repository-Secrets und werden uebersprungen.
     if: |
-      github.event_name == 'pull_request_review' ||
-      ((github.event_name == 'pull_request_review_comment' || github.event_name == 'issue_comment') &&
+      (github.event.pull_request == null || github.event.pull_request.head.repo.fork != true) &&
+      ((github.event_name == 'pull_request_review' &&
+        !(github.event.review.user.type == 'Bot' && startsWith(github.event.review.user.login, 'paca-agents'))) ||
+       ((github.event_name == 'pull_request_review_comment' || github.event_name == 'issue_comment') &&
         (github.event.pull_request != null || github.event.issue.pull_request != null) &&
-        !(github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.user.login, 'paca-agents')))
+        !(github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.user.login, 'paca-agents'))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Job-Concurrency statt Workflow-Concurrency: nur Laeufe, die das Gate passieren,
+    # koennen einander ersetzen - ein gefilterter Bot-Kommentar bricht keinen echten Push ab.
+    concurrency:
+      group: paca-pr-push-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     steps:
       - name: Require a Paca task reference
         id: gate
