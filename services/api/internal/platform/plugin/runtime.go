@@ -789,18 +789,22 @@ func (r *Runtime) DeliverEvent(ctx context.Context, topic string, payload any, o
 // and is reported as having handled the event, exactly as before. retryable
 // says whether running the event again could do better.
 func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic string, data []byte) (retryable bool, err error) {
-	fn := inst.mod.ExportedFunction("HandleEvent")
-	if fn == nil {
-		return false, nil
-	}
-
 	if maxBytes := r.limits.MaxRequestBodyBytes; maxBytes > 0 && int64(len(data)) > maxBytes {
 		r.log.Warn("plugin: event payload exceeds size limit, dropping",
 			"name", inst.plugin.Name, "topic", topic, "size", len(data), "limit", maxBytes)
 		return false, fmt.Errorf("event payload of %d bytes exceeds the %d byte limit", len(data), maxBytes)
 	}
 
-	inst.mu.Lock()
+	// Take the lock on the instance that will actually serve this delivery:
+	// a poisoned or capped instance is replaced first, and a caller queued
+	// behind a trapping call re-checks the mark once it holds the lock (see
+	// acquire).
+	inst = r.acquire(ctx, inst)
+	fn := inst.mod.ExportedFunction("HandleEvent")
+	if fn == nil {
+		inst.mu.Unlock()
+		return false, nil
+	}
 
 	// A trapped malloc leaves the instance unusable, and unlike callExport
 	// there is no next caller to pay for the swap: this delivery replaces the
