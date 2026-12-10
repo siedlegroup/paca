@@ -2,16 +2,57 @@
 	"bulkEdit": {
 		"toolbarLabel": "일괄 작업",
 		"selectTask": "{{title}} 선택",
-		"selected": "{{count}}개 선택됨",
-		"setStatus": "상태 설정…",
-		"setImportance": "중요도 설정…",
-		"setAssignee": "담당자 지정…",
-		"unassigned": "미지정",
-		"assigneeListIncomplete": "모든 구성원을 불러오지 못했습니다",
-		"partialFailure": "{{total}}개 중 {{failed}}개를 변경하지 못했습니다",
 		"dueDate": "마감일",
 		"clearDueDate": "마감일 지우기",
-		"clearSelection": "선택 해제"
+		"clearSelection": "선택 해제",
+		"selected_one": "{{count}}개 선택됨",
+		"selected_other": "{{count}}개 선택됨",
+		"clearHint": "선택 해제 (Esc)",
+		"selectGroup": "{{group}}의 모든 작업 선택",
+		"menuTitle_one": "작업 {{count}}개 선택됨",
+		"menuTitle_other": "작업 {{count}}개 선택됨",
+		"status": "상태",
+		"assignee": "담당자",
+		"assigneeMode": "담당자 변경 방식",
+		"addMode": "추가",
+		"replaceMode": "교체",
+		"addAssignee": "담당자 추가",
+		"addAssigneeHint": "각 작업에 이 사람을 추가하고 다른 담당자는 유지합니다.",
+		"replaceAssigneesHint": "이 사람을 각 작업의 유일한 담당자로 지정합니다.",
+		"unassignAll": "모든 담당자 해제",
+		"sprint": "스프린트",
+		"backlog": "백로그 (스프린트 없음)",
+		"activeSprint": "진행 중",
+		"epic": "에픽",
+		"noEpic": "에픽 없음",
+		"priority": "우선순위",
+		"type": "유형",
+		"delete": "삭제",
+		"deleteCount_one": "작업 {{count}}개 삭제",
+		"deleteCount_other": "작업 {{count}}개 삭제",
+		"copyIds_one": "작업 ID {{count}}개 복사",
+		"copyIds_other": "작업 ID {{count}}개 복사",
+		"dragging_one": "작업 {{count}}개",
+		"dragging_other": "작업 {{count}}개",
+		"updated_one": "작업 {{count}}개를 업데이트했습니다",
+		"updated_other": "작업 {{count}}개를 업데이트했습니다",
+		"updatedPartial": "작업 {{total}}개 중 {{updated}}개를 업데이트했습니다",
+		"failedLine": "{{tasks}}: {{reason}}",
+		"epicsSkipped_one": "에픽 {{count}}개를 제외했습니다: 에픽은 다른 에픽에 속할 수 없습니다.",
+		"epicsSkipped_other": "에픽 {{count}}개를 제외했습니다: 에픽은 다른 에픽에 속할 수 없습니다.",
+		"onlyEpics": "에픽은 다른 에픽에 속할 수 없습니다.",
+		"deleted_one": "작업 {{count}}개를 삭제했습니다",
+		"deleted_other": "작업 {{count}}개를 삭제했습니다",
+		"deletedPartial": "작업 {{total}}개 중 {{deleted}}개를 삭제했습니다",
+		"deleteDialog": {
+			"title_one": "작업 {{count}}개를 삭제할까요?",
+			"title_other": "작업 {{count}}개를 삭제할까요?",
+			"description_one": "선택한 작업 {{count}}개와 모든 데이터가 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
+			"description_other": "선택한 작업 {{count}}개와 모든 데이터가 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
+			"cancel": "취소",
+			"delete_one": "{{count}}개 삭제",
+			"delete_other": "{{count}}개 삭제"
+		}
 	},
 	"project": {
 		"notFound": "프로젝트를 찾을 수 없거나 접근 권한이 없습니다.",
@@ -674,7 +715,20 @@
 			"noOutput": "에이전트가 출력을 생성하지 않았습니다.",
 			"loadingOlder": "불러오는 중…",
 			"newBelow_one": "새 메시지 {{count}}개",
-			"newBelow_other": "새 메시지 {{count}}개"
+			"newBelow_other": "새 메시지 {{count}}개",
+			"retry": "다시 시도",
+			"retryOf": "이전 실행의 재시도",
+			"interruptReasons": {
+				"runner_shutdown": "러너 종료",
+				"orphaned": "러너 유실",
+				"timeout": "시간 초과",
+				"max_tool_calls": "도구 호출 한도",
+				"provider_rate_limit": "속도 제한",
+				"provider_credits": "크레딧 부족",
+				"sandbox_start_failed": "샌드박스 시작 실패",
+				"bridge_offline": "브리지 오프라인",
+				"error": "오류"
+			}
 		},
 		"busyDialog": {
 			"title": "에이전트가 사용 중입니다",
@@ -2251,7 +2305,8 @@
 			"searchPlaceholder": "메시지 검색…",
 			"dateFrom": "시작일",
 			"dateTo": "종료일",
-			"clearAll": "필터 초기화"
+			"clearAll": "필터 초기화",
+			"interruptedOnly": "중단된 실행만"
 		},
 		"list": {
 			"noPermission": {
@@ -3024,7 +3079,13 @@
 				"skipped": "건너뜀 (이미 적용됨)"
 			},
 			"startedAt": "{{time}}에 시작됨",
-			"viewSteps": "단계 보기"
+			"viewSteps": "단계 보기",
+			"step": {
+				"executedAt": "{{time}}에 실행됨",
+				"output": "출력",
+				"input": "입력",
+				"truncated": "처음 {{limit}}자를 표시합니다"
+			}
 		},
 		"dependencyMap": {
 			"title": "종속성 맵",

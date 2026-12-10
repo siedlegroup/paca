@@ -2,16 +2,57 @@
 	"bulkEdit": {
 		"toolbarLabel": "ერთიანი მოქმედებები",
 		"selectTask": "მონიშვნა: {{title}}",
-		"selected": "მონიშნულია: {{count}}",
-		"setStatus": "სტატუსის დაყენება…",
-		"setImportance": "მნიშვნელოვნების დაყენება…",
-		"setAssignee": "შემსრულებლის დანიშვნა…",
-		"unassigned": "შემსრულებლის გარეშე",
-		"assigneeListIncomplete": "ყველა წევრი ვერ ჩაიტვირთა",
-		"partialFailure": "{{total}}-დან {{failed}} ვერ შეიცვალა",
 		"dueDate": "ვადა",
 		"clearDueDate": "ვადის მოხსნა",
-		"clearSelection": "მონიშვნის გაუქმება"
+		"clearSelection": "მონიშვნის გაუქმება",
+		"selected_one": "არჩეულია {{count}}",
+		"selected_other": "არჩეულია {{count}}",
+		"clearHint": "არჩევის გაუქმება (Esc)",
+		"selectGroup": "{{group}}-ის ყველა დავალების არჩევა",
+		"menuTitle_one": "არჩეულია {{count}} დავალება",
+		"menuTitle_other": "არჩეულია {{count}} დავალება",
+		"status": "სტატუსი",
+		"assignee": "შემსრულებელი",
+		"assigneeMode": "შემსრულებლების შეცვლის წესი",
+		"addMode": "დამატება",
+		"replaceMode": "ჩანაცვლება",
+		"addAssignee": "შემსრულებლის დამატება",
+		"addAssigneeHint": "ამატებს პირს თითოეულ დავალებაზე და ინარჩუნებს სხვა შემსრულებლებს.",
+		"replaceAssigneesHint": "პირს ხდის თითოეული დავალების ერთადერთ შემსრულებლად.",
+		"unassignAll": "ყველა შემსრულებლის მოხსნა",
+		"sprint": "სპრინტი",
+		"backlog": "ბექლოგი (სპრინტის გარეშე)",
+		"activeSprint": "აქტიური",
+		"epic": "ეპიკი",
+		"noEpic": "ეპიკის გარეშე",
+		"priority": "პრიორიტეტი",
+		"type": "ტიპი",
+		"delete": "წაშლა",
+		"deleteCount_one": "{{count}} დავალების წაშლა",
+		"deleteCount_other": "{{count}} დავალების წაშლა",
+		"copyIds_one": "{{count}} დავალების ID-ის კოპირება",
+		"copyIds_other": "{{count}} დავალების ID-ის კოპირება",
+		"dragging_one": "{{count}} დავალება",
+		"dragging_other": "{{count}} დავალება",
+		"updated_one": "განახლდა {{count}} დავალება",
+		"updated_other": "განახლდა {{count}} დავალება",
+		"updatedPartial": "განახლდა {{updated}} დავალება {{total}}-დან",
+		"failedLine": "{{tasks}}: {{reason}}",
+		"epicsSkipped_one": "გამოტოვებულია {{count}} ეპიკი: ეპიკი ვერ იქნება სხვა ეპიკის ნაწილი.",
+		"epicsSkipped_other": "გამოტოვებულია {{count}} ეპიკი: ეპიკი ვერ იქნება სხვა ეპიკის ნაწილი.",
+		"onlyEpics": "ეპიკი ვერ იქნება სხვა ეპიკის ნაწილი.",
+		"deleted_one": "წაიშალა {{count}} დავალება",
+		"deleted_other": "წაიშალა {{count}} დავალება",
+		"deletedPartial": "წაიშალა {{deleted}} დავალება {{total}}-დან",
+		"deleteDialog": {
+			"title_one": "წაიშალოს {{count}} დავალება?",
+			"title_other": "წაიშალოს {{count}} დავალება?",
+			"description_one": "არჩეული {{count}} დავალება და მთელი მათი მონაცემები სამუდამოდ წაიშლება. ამ მოქმედების გაუქმება შეუძლებელია.",
+			"description_other": "არჩეული {{count}} დავალება და მთელი მათი მონაცემები სამუდამოდ წაიშლება. ამ მოქმედების გაუქმება შეუძლებელია.",
+			"cancel": "გაუქმება",
+			"delete_one": "{{count}}-ის წაშლა",
+			"delete_other": "{{count}}-ის წაშლა"
+		}
 	},
 	"project": {
 		"notFound": "პროექტი ვერ მოიძებნა ან წვდომა აკრძალულია.",
@@ -675,7 +716,20 @@
 			"noOutput": "აგენტმა შედეგი არ დააბრუნა.",
 			"loadingOlder": "იტვირთება…",
 			"newBelow_one": "{{count}} ახალი შეტყობინება",
-			"newBelow_other": "{{count}} ახალი შეტყობინება"
+			"newBelow_other": "{{count}} ახალი შეტყობინება",
+			"retry": "ხელახლა ცდა",
+			"retryOf": "წინა გაშვების ხელახალი ცდა",
+			"interruptReasons": {
+				"runner_shutdown": "Runner გაჩერდა",
+				"orphaned": "Runner დაიკარგა",
+				"timeout": "დრო ამოიწურა",
+				"max_tool_calls": "ხელსაწყოს გამოძახებების ლიმიტი",
+				"provider_rate_limit": "სიჩქარის ლიმიტი",
+				"provider_credits": "კრედიტი ამოიწურა",
+				"sandbox_start_failed": "Sandbox ვერ გაეშვა",
+				"bridge_offline": "Bridge გათიშულია",
+				"error": "შეცდომა"
+			}
 		},
 		"busyDialog": {
 			"title": "აგენტი დაკავებულია",
@@ -2252,7 +2306,8 @@
 			"searchPlaceholder": "შეტყობინებების ძიება…",
 			"dateFrom": "დან",
 			"dateTo": "მდე",
-			"clearAll": "ფილტრების გასუფთავება"
+			"clearAll": "ფილტრების გასუფთავება",
+			"interruptedOnly": "მხოლოდ შეწყვეტილი გაშვებები"
 		},
 		"list": {
 			"noPermission": {
@@ -3029,7 +3084,13 @@
 				"skipped": "გამოტოვებული (უკვე გამოყენებულია)"
 			},
 			"startedAt": "დაიწყო {{time}}",
-			"viewSteps": "ნაბიჯების ნახვა"
+			"viewSteps": "ნაბიჯების ნახვა",
+			"step": {
+				"executedAt": "შესრულდა {{time}}",
+				"output": "გამომავალი მონაცემები",
+				"input": "შემავალი მონაცემები",
+				"truncated": "ნაჩვენებია პირველი {{limit}} სიმბოლო"
+			}
 		},
 		"dependencyMap": {
 			"title": "დამოკიდებულებების რუკა",

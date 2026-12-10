@@ -2,16 +2,57 @@
 	"bulkEdit": {
 		"toolbarLabel": "一括操作",
 		"selectTask": "{{title}} を選択",
-		"selected": "{{count}} 件選択中",
-		"setStatus": "ステータスを設定…",
-		"setImportance": "重要度を設定…",
-		"setAssignee": "担当者を設定…",
-		"unassigned": "未割り当て",
-		"assigneeListIncomplete": "全員を読み込めませんでした",
-		"partialFailure": "{{total}} 件中 {{failed}} 件を変更できませんでした",
 		"dueDate": "期限",
 		"clearDueDate": "期限をクリア",
-		"clearSelection": "選択を解除"
+		"clearSelection": "選択を解除",
+		"selected_one": "{{count}} 件選択中",
+		"selected_other": "{{count}} 件選択中",
+		"clearHint": "選択を解除 (Esc)",
+		"selectGroup": "{{group}} のすべてのタスクを選択",
+		"menuTitle_one": "{{count}} 件のタスクを選択中",
+		"menuTitle_other": "{{count}} 件のタスクを選択中",
+		"status": "ステータス",
+		"assignee": "担当者",
+		"assigneeMode": "担当者の変更方法",
+		"addMode": "追加",
+		"replaceMode": "置き換え",
+		"addAssignee": "担当者を追加",
+		"addAssigneeHint": "各タスクにこの人を追加し、他の担当者はそのまま残します。",
+		"replaceAssigneesHint": "この人を各タスクの唯一の担当者にします。",
+		"unassignAll": "すべての担当者を外す",
+		"sprint": "スプリント",
+		"backlog": "バックログ (スプリントなし)",
+		"activeSprint": "進行中",
+		"epic": "エピック",
+		"noEpic": "エピックなし",
+		"priority": "優先度",
+		"type": "タイプ",
+		"delete": "削除",
+		"deleteCount_one": "{{count}} 件のタスクを削除",
+		"deleteCount_other": "{{count}} 件のタスクを削除",
+		"copyIds_one": "{{count}} 件のタスク ID をコピー",
+		"copyIds_other": "{{count}} 件のタスク ID をコピー",
+		"dragging_one": "{{count}} 件のタスク",
+		"dragging_other": "{{count}} 件のタスク",
+		"updated_one": "{{count}} 件のタスクを更新しました",
+		"updated_other": "{{count}} 件のタスクを更新しました",
+		"updatedPartial": "{{total}} 件中 {{updated}} 件のタスクを更新しました",
+		"failedLine": "{{tasks}}: {{reason}}",
+		"epicsSkipped_one": "{{count}} 件のエピックを除外しました: エピックは別のエピックに属せません。",
+		"epicsSkipped_other": "{{count}} 件のエピックを除外しました: エピックは別のエピックに属せません。",
+		"onlyEpics": "エピックは別のエピックに属せません。",
+		"deleted_one": "{{count}} 件のタスクを削除しました",
+		"deleted_other": "{{count}} 件のタスクを削除しました",
+		"deletedPartial": "{{total}} 件中 {{deleted}} 件のタスクを削除しました",
+		"deleteDialog": {
+			"title_one": "{{count}} 件のタスクを削除しますか?",
+			"title_other": "{{count}} 件のタスクを削除しますか?",
+			"description_one": "選択した {{count}} 件のタスクとそのすべてのデータが完全に削除されます。この操作は元に戻せません。",
+			"description_other": "選択した {{count}} 件のタスクとそのすべてのデータが完全に削除されます。この操作は元に戻せません。",
+			"cancel": "キャンセル",
+			"delete_one": "{{count}} 件を削除",
+			"delete_other": "{{count}} 件を削除"
+		}
 	},
 	"project": {
 		"notFound": "プロジェクトが見つからないか、アクセスが拒否されました。",
@@ -674,7 +715,20 @@
 			"noOutput": "エージェントは出力を生成しませんでした。",
 			"loadingOlder": "読み込み中…",
 			"newBelow_one": "新着メッセージ{{count}}件",
-			"newBelow_other": "新着メッセージ{{count}}件"
+			"newBelow_other": "新着メッセージ{{count}}件",
+			"retry": "再試行",
+			"retryOf": "以前の実行の再試行",
+			"interruptReasons": {
+				"runner_shutdown": "ランナー停止",
+				"orphaned": "ランナー消失",
+				"timeout": "タイムアウト",
+				"max_tool_calls": "ツール呼び出し上限",
+				"provider_rate_limit": "レート制限",
+				"provider_credits": "クレジット不足",
+				"sandbox_start_failed": "サンドボックス起動失敗",
+				"bridge_offline": "ブリッジ未接続",
+				"error": "エラー"
+			}
 		},
 		"busyDialog": {
 			"title": "エージェントは対応中です",
@@ -2251,7 +2305,8 @@
 			"searchPlaceholder": "メッセージを検索…",
 			"dateFrom": "開始日",
 			"dateTo": "終了日",
-			"clearAll": "フィルターをクリア"
+			"clearAll": "フィルターをクリア",
+			"interruptedOnly": "中断された実行のみ"
 		},
 		"list": {
 			"noPermission": {
@@ -3024,7 +3079,13 @@
 				"skipped": "スキップ（適用済み）"
 			},
 			"startedAt": "{{time}}に開始",
-			"viewSteps": "ステップを表示"
+			"viewSteps": "ステップを表示",
+			"step": {
+				"executedAt": "{{time}}に実行",
+				"output": "出力",
+				"input": "入力",
+				"truncated": "最初の{{limit}}文字を表示しています"
+			}
 		},
 		"dependencyMap": {
 			"title": "依存関係マップ",
