@@ -850,11 +850,24 @@ func TestGitHandler_TransientProviderMessageIsAttached(t *testing.T) {
 		t.Fatalf("transient: %d %s", rec.Code, rec.Body)
 	}
 
-	// Secrets in the message stay masked, an overlong one is capped.
+	// Secrets in the message stay masked.
 	rec = fail(&gitprovider.Error{Code: gitprovider.CodeTransient, Message: "fetch failed token ghp_" + strings.Repeat("a", 30) + " " + strings.Repeat("x", 900)})
 	msg := details(rec)["provider_message"]
-	if strings.Contains(msg, "ghp_") || len([]rune(msg)) > 501 {
-		t.Fatalf("not redacted or capped: %q", msg)
+	if strings.Contains(msg, "ghp_") {
+		t.Fatalf("secret not redacted: %q", msg)
+	}
+
+	// An overlong one is capped at exactly maxProviderMessage characters of the
+	// message plus the "…" the helper appends when it had to cut: 500 runes of
+	// body and one ellipsis, 501 in all. Both halves are pinned, so widening
+	// the cap in gitsvc fails here instead of silently passing. The number is
+	// repeated from gitsvc.maxProviderMessage (unexported) on purpose: this
+	// test must fail when someone changes it, and a helper reading the constant
+	// would move with it.
+	const maxBodyRunes = 500
+	if len([]rune(msg)) != maxBodyRunes+1 || !strings.HasSuffix(msg, "…") ||
+		len([]rune(strings.TrimSuffix(msg, "…"))) != maxBodyRunes {
+		t.Fatalf("not capped to exactly %d runes + …: %d runes %q", maxBodyRunes, len([]rune(msg)), msg)
 	}
 
 	// A message-less transient is unchanged: 503, no details.
@@ -862,8 +875,18 @@ func TestGitHandler_TransientProviderMessageIsAttached(t *testing.T) {
 	if rec.Code != 503 || errCode(rec) != "GIT_PROVIDER_UNAVAILABLE" || strings.Contains(rec.Body.String(), "error_details") {
 		t.Fatalf("message-less transient: %d %s", rec.Code, rec.Body)
 	}
-	// Not-a-provider failures keep their mapping and carry no provider text.
-	if rec := fail(gitdom.ErrProviderUnavailable); rec.Code != 503 || strings.Contains(rec.Body.String(), "error_details") {
+	// A transient whose message is blank after redaction and trimming has
+	// nothing to attach, so it is as quiet as the message-less one. This one
+	// does go through the transient branch, unlike the sentinel below.
+	rec = fail(&gitprovider.Error{Code: gitprovider.CodeTransient, Message: "  \n\t "})
+	if rec.Code != 503 || errCode(rec) != "GIT_PROVIDER_UNAVAILABLE" || strings.Contains(rec.Body.String(), "error_details") {
+		t.Fatalf("blank transient: %d %s", rec.Code, rec.Body)
+	}
+	// The sentinel is not a provider error: providerError hands it back
+	// untouched and the presenter maps it, so it keeps its status and code
+	// without ever reaching the transient branch. That is its mapping, not a
+	// property of the transient path — do not cite it as coverage of one.
+	if rec := fail(gitdom.ErrProviderUnavailable); rec.Code != 503 || errCode(rec) != "GIT_PROVIDER_UNAVAILABLE" || strings.Contains(rec.Body.String(), "error_details") {
 		t.Fatalf("sentinel: %d %s", rec.Code, rec.Body)
 	}
 }
