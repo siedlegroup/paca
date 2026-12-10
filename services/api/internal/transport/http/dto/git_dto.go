@@ -230,11 +230,12 @@ type GitInlineComment struct {
 	Body string `json:"body"`
 }
 
-// GitReviewRequest is the body for …/reviews and …/approvals. The verdict comes
-// from the route (comment | request_changes, or approve), never the body, so a
-// route gate decides who may approve.
+// GitReviewRequest is the body for …/reviews and …/approvals. On /reviews the
+// verdict comes from the body (approve | comment | request_changes); on
+// /approvals the route always approves regardless of the body verdict, so a
+// route gate (git:approve) decides who may approve.
 type GitReviewRequest struct {
-	Verdict  string             `json:"verdict"` // reviews only: comment | request_changes
+	Verdict  string             `json:"verdict"` // reviews: approve | comment | request_changes; approvals: ignored
 	Summary  string             `json:"summary"`
 	Comments []GitInlineComment `json:"comments"`
 	HeadSHA  string             `json:"head_sha"`

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Paca-AI/api/internal/apierr"
 	gitdom "github.com/Paca-AI/api/internal/domain/git"
+	"github.com/Paca-AI/api/internal/platform/authz/iam"
 	"github.com/Paca-AI/api/internal/platform/gitprovider"
 	gitsvc "github.com/Paca-AI/api/internal/service/git"
 	"github.com/Paca-AI/api/internal/transport/http/dto"
@@ -65,6 +66,7 @@ type GitHandler struct {
 	svc    GitService
 	agents GitAgentLookup
 	ops    GitOps
+	iam    *iam.Authorizer
 }
 
 // NewGitHandler returns a GitHandler.
@@ -73,6 +75,12 @@ func NewGitHandler(svc GitService) *GitHandler { return &GitHandler{svc: svc} }
 // WithAgentLookup enables the per-agent identity endpoints.
 func (h *GitHandler) WithAgentLookup(a GitAgentLookup) *GitHandler {
 	h.agents = a
+	return h
+}
+
+// WithIAM wires the IAM authorizer for handler-level permission checks.
+func (h *GitHandler) WithIAM(a *iam.Authorizer) *GitHandler {
+	h.iam = a
 	return h
 }
 

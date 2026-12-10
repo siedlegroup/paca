@@ -610,7 +610,7 @@ func New(cfg *config.Config) (*App, error) {
 	})
 	// Routes webhook events to agent runs and keeps run status current.
 	gitRouter := gitsvc.NewRouter(gitService, gitAgentDirectory{repo: agentRepo}, gitRunStarter{agents: agentService}, gitsvc.RouterOptions{}, log)
-	gitHandler := handler.NewGitHandler(gitService).WithAgentLookup(gitAgentLookup{repo: agentRepo}).WithOps(gitService)
+	gitHandler := handler.NewGitHandler(gitService).WithAgentLookup(gitAgentLookup{repo: agentRepo}).WithOps(gitService).WithIAM(authorizer)
 	environmentHandler := handler.NewEnvironmentHandler(environmentService, cfg.AIAgentInternalKey).
 		WithListScoper(authorizer).
 		WithDeploymentConfig(cfg.SSHBastionHost, cfg.PortForwardHost).

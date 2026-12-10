@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	gitdom "github.com/Paca-AI/api/internal/domain/git"
+	"github.com/Paca-AI/api/internal/platform/authz/iam"
 	"github.com/Paca-AI/api/internal/platform/gitprovider"
 	gitsvc "github.com/Paca-AI/api/internal/service/git"
 	"github.com/Paca-AI/api/internal/transport/http/middleware"
@@ -108,9 +109,39 @@ func (f *fakeOps) UnlinkTaskBranch(_ context.Context, _ gitsvc.TaskRef, repo uui
 }
 func (f *fakeOps) RerunChecks(context.Context, gitsvc.Scope, string, string) error { return f.err }
 
+// fakeIAMStore is a minimal Store that returns a fixed set of grants.
+type fakeIAMStore struct {
+	grants []iam.Grant
+}
+
+func (f *fakeIAMStore) ListGrants(_ context.Context, p iam.Principal) ([]iam.Grant, error) {
+	return f.grants, nil
+}
+
+// allowApproveGrant returns a Grant that allows git:approve on project/*.
+func allowApproveGrant() iam.Grant {
+	return iam.Grant{
+		RoleID: "test-role",
+		Policy: &iam.Policy{
+			Version: "1",
+			Statements: []iam.Statement{
+				{
+					Effect:    iam.EffectAllow,
+					Actions:   []string{"git:approve"},
+					Resources: []string{"project/*"},
+				},
+			},
+		},
+	}
+}
+
 func serveOps(t *testing.T, f *fakeOps, method, target, body string, actor *uuid.UUID, header map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	h := NewGitHandler(&fakeGitSvc{}).WithAgentLookup(agentLookup).WithOps(f)
+	// Wire a permissive IAM authorizer that allows git:approve for testing.
+	store := &fakeIAMStore{grants: []iam.Grant{allowApproveGrant()}}
+	iamAuth := iam.NewAuthorizer(store, iam.NewRegistry(), iam.NewAttributeSchema())
+	h = h.WithIAM(iamAuth)
 	r := chi.NewRouter()
 	base := "/projects/{projectId}/git/repositories/{repositoryId}"
 	r.Get(base+"/issues", h.ListIssues)
@@ -186,15 +217,30 @@ func TestGitOpsHandler_ScopeComesFromTheRouteAndTheAuthenticatedAccount(t *testi
 	}
 }
 
-func TestGitOpsHandler_ReviewsCannotApproveAndApprovalsAlwaysApprove(t *testing.T) {
+func TestGitOpsHandler_ReviewsApproveAndApprovalsAlwaysApprove(t *testing.T) {
 	agent, project, repo := uuid.New(), uuid.New(), uuid.New()
 	base := fmt.Sprintf("/projects/%s/git/repositories/%s/change-requests/7", project, repo)
 	f := &fakeOps{}
 
-	// The verdict is decided by the route (and so by its gate), never the body.
-	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"approve","summary":"ship it"}`, &agent, nil); rec.Code != 400 {
-		t.Fatalf("approving through /reviews must be refused: %d %s", rec.Code, rec.Body)
+	// approve via /reviews must succeed and carry the head_sha through.
+	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"approve","head_sha":"abc123"}`, &agent, nil); rec.Code != 200 {
+		t.Fatalf("approve via /reviews must succeed: %d %s", rec.Code, rec.Body)
 	}
+	if f.review.Verdict != gitprovider.VerdictApprove || f.review.HeadSHA != "abc123" {
+		t.Fatalf("approve review = %+v", f.review)
+	}
+
+	// approve with no head_sha must be refused.
+	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"approve"}`, &agent, nil); rec.Code != 400 {
+		t.Fatalf("approve without head_sha must be refused: %d %s", rec.Code, rec.Body)
+	}
+
+	// approve with a summary must be refused.
+	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"approve","head_sha":"abc","summary":"ship it"}`, &agent, nil); rec.Code != 400 {
+		t.Fatalf("approve with summary must be refused: %d %s", rec.Code, rec.Body)
+	}
+
+	// default verdict (comment) still works.
 	if rec := serveOps(t, f, "POST", base+"/reviews", `{"summary":"notes","head_sha":"abc","comments":[{"path":"a.go","line":3,"body":"x"}]}`, &agent, nil); rec.Code != 200 {
 		t.Fatalf("default verdict: %d %s", rec.Code, rec.Body)
 	}
@@ -204,8 +250,87 @@ func TestGitOpsHandler_ReviewsCannotApproveAndApprovalsAlwaysApprove(t *testing.
 	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"request_changes","summary":"no"}`, &agent, nil); rec.Code != 200 || f.review.Verdict != gitprovider.VerdictRequestChanges {
 		t.Fatalf("request_changes: %d %+v", rec.Code, f.review)
 	}
+
+	// /approvals always approves regardless of body verdict.
 	if rec := serveOps(t, f, "POST", base+"/approvals", `{"verdict":"request_changes","summary":"lgtm"}`, &agent, nil); rec.Code != 200 || f.review.Verdict != gitprovider.VerdictApprove {
 		t.Fatalf("a body verdict must not override the route: %d %+v", rec.Code, f.review)
+	}
+
+	// unknown verdict is still refused.
+	if rec := serveOps(t, f, "POST", base+"/reviews", `{"verdict":"dismiss"}`, &agent, nil); rec.Code != 400 {
+		t.Fatalf("unknown verdict must be refused: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestGitOpsHandler_ReviewsApproveRequiresGitApprove(t *testing.T) {
+	agent, project, repo := uuid.New(), uuid.New(), uuid.New()
+	base := fmt.Sprintf("/projects/%s/git/repositories/%s/change-requests/7", project, repo)
+	f := &fakeOps{}
+	// Store with NO git:approve grant — only git:write.
+	store := &fakeIAMStore{grants: []iam.Grant{
+		{
+			RoleID: "write-only",
+			Policy: &iam.Policy{
+				Version: "1",
+				Statements: []iam.Statement{
+					{
+						Effect:    iam.EffectAllow,
+						Actions:   []string{"git:write"},
+						Resources: []string{"project/*"},
+					},
+				},
+			},
+		},
+	}}
+
+	// Wire the handler with the write-only store.
+	h := NewGitHandler(&fakeGitSvc{}).WithAgentLookup(agentLookup).WithOps(f)
+	iamAuth := iam.NewAuthorizer(store, iam.NewRegistry(), iam.NewAttributeSchema())
+	h = h.WithIAM(iamAuth)
+	r := chi.NewRouter()
+	r.Post("/projects/{projectId}/git/repositories/{repositoryId}/change-requests/{number}/reviews", h.SubmitReview)
+
+	// approve with git:write but no git:approve must be refused with 403.
+	req := httptest.NewRequestWithContext(t.Context(), "POST", base+"/reviews", bytes.NewBufferString(`{"verdict":"approve","head_sha":"abc123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(middleware.WithActorID(req.Context(), agent))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("approve without git:approve must be refused with 403: %d %s", rec.Code, rec.Body)
+	}
+
+	// comment still works at the same store (no git:approve needed).
+	req = httptest.NewRequestWithContext(t.Context(), "POST", base+"/reviews", bytes.NewBufferString(`{"summary":"notes"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(middleware.WithActorID(req.Context(), agent))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("comment without git:approve must succeed: %d %s", rec.Code, rec.Body)
+	}
+	if f.review.Verdict != gitprovider.VerdictComment {
+		t.Fatalf("comment review = %+v", f.review)
+	}
+}
+
+func TestGitOpsHandler_ReviewsApproveFailsClosedWithoutIAM(t *testing.T) {
+	agent, project, repo := uuid.New(), uuid.New(), uuid.New()
+	base := fmt.Sprintf("/projects/%s/git/repositories/%s/change-requests/7", project, repo)
+	f := &fakeOps{}
+
+	// Wire the handler WITHOUT .WithIAM — the fail-closed guard must return 403.
+	h := NewGitHandler(&fakeGitSvc{}).WithAgentLookup(agentLookup).WithOps(f)
+	r := chi.NewRouter()
+	r.Post("/projects/{projectId}/git/repositories/{repositoryId}/change-requests/{number}/reviews", h.SubmitReview)
+
+	req := httptest.NewRequestWithContext(t.Context(), "POST", base+"/reviews", bytes.NewBufferString(`{"verdict":"approve","head_sha":"abc123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(middleware.WithActorID(req.Context(), agent))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("approve without IAM authorizer must fail closed with 403: %d %s", rec.Code, rec.Body)
 	}
 }
 

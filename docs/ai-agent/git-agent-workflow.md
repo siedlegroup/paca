@@ -430,7 +430,7 @@ All authorization is declared on the routes (router gates); handlers and service
 | `POST …/change-requests/{n}/approvals` | `git:approve` |
 | `POST …/change-requests/{n}/merge` | `git:merge` |
 
-The verdict of a review comes from the route (`reviews` accepts `comment` and `request_changes`; `approvals` approves), so a route gate decides who may approve. `approve` and `merge` are in no role template; the project Admin role's `*` includes them. The Editor template holds `git:read` and `git:write`. An agent needs the actions it uses in its project role. The `X-Paca-Conversation-Id` header attributes a call to a conversation only if the calling agent owns it.
+The verdict of a review comes from the body on `/reviews` (`approve`, `comment`, or `request_changes`); on `/approvals` the route always approves regardless of the body verdict, so a route gate (`git:approve`) decides who may approve. An `approve` through `/reviews` is gated by the route's `git:write` and must carry a `head_sha` with no summary or inline comments. `approve` and `merge` are in no role template; the project Admin role's `*` includes them. The Editor template holds `git:read` and `git:write`. An agent needs the actions it uses in its project role. The `X-Paca-Conversation-Id` header attributes a call to a conversation only if the calling agent owns it.
 
 **Workflow configuration and runs**
 
