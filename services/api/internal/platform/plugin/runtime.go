@@ -407,12 +407,12 @@ func (r *Runtime) spawn(ctx context.Context, p plugindom.Plugin, wasmBytes []byt
 		if callErr != nil {
 			_ = mod.Close(ctx)
 			_ = wasmRT.Close(ctx)
-			return nil, fmt.Errorf("Init: %w", callErr)
+			return nil, fmt.Errorf("init: %w", callErr)
 		}
 		if len(results) > 0 && results[0] != 0 {
 			_ = mod.Close(ctx)
 			_ = wasmRT.Close(ctx)
-			return nil, fmt.Errorf("Init returned status %d", results[0])
+			return nil, fmt.Errorf("init returned status %d", results[0])
 		}
 	}
 
