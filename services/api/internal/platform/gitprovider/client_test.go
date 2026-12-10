@@ -219,6 +219,15 @@ func TestClient_TransportFailureNamesItsShape(t *testing.T) {
 			want: prefix + ": the plugin is not loaded",
 		},
 		{
+			// The wording used to be the identifier. If it comes back as one,
+			// this fails: a failure that only says "not loaded" in its text is
+			// not classified, because a reworded runtime would silently stop
+			// being recognised.
+			name: "not-loaded wording without the sentinel is not a classification",
+			err:  errors.New(`plugin "p" not loaded`),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+		{
 			name: "unknown transport failure",
 			err:  errors.New("connection reset by peer"),
 			want: prefix + ": the plugin call failed and the cause was not identified",
