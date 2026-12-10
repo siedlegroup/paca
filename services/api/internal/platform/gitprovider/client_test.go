@@ -4,7 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/tetratelabs/wazero/sys"
+
+	"github.com/Paca-AI/api/internal/platform/pluginerr"
 )
 
 type fakeDoer struct {
@@ -160,5 +167,116 @@ func TestClient_DescribeIdentity(t *testing.T) {
 	d.status, d.resp = 404, `{"ok":false,"error":{"code":"not_found","message":"gone"}}`
 	if _, err := c.DescribeIdentity(context.Background(), DescribeIdentityRequest{}); !IsCode(err, CodeNotFound) {
 		t.Errorf("unknown identity is not_found: %v", err)
+	}
+}
+
+// TestClient_TransportFailureNamesItsShape pins the bounded classification: an
+// unavailable plugin keeps the fixed leading sentence and appends one fixed
+// phrase chosen from the error's shape, so a 503 says which kind of failure it
+// was instead of repeating one constant forever.
+func TestClient_TransportFailureNamesItsShape(t *testing.T) {
+	const prefix = "provider plugin is unavailable"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			// Wazero's real deadline shape, wrapped the way callExport wraps it:
+			// errors.Is must still reach context.DeadlineExceeded through %w.
+			name: "call deadline overrun, as wazero reports it",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(sys.ExitCodeDeadlineExceeded)),
+			want: prefix + ": the plugin call exceeded its time limit",
+		},
+		{
+			name: "call deadline overrun, as a plain context error",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", context.DeadlineExceeded),
+			want: prefix + ": the plugin call exceeded its time limit",
+		},
+		{
+			name: "caller cancelled the call, so no timeout is claimed",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(sys.ExitCodeContextCanceled)),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+		{
+			name: "plugin trapped, as wazero reports it",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(2)),
+			want: prefix + ": the plugin stopped unexpectedly",
+		},
+		{
+			name: "trap text with no exit code",
+			err:  errors.New("plugin \"p\": HandleRequest: wasm error: unreachable\nwasm stack trace:\n\tmalloc"),
+			want: prefix + ": the plugin stopped unexpectedly",
+		},
+		{
+			name: "module closed cleanly with exit code 0 is not a trap",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(0)),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+		{
+			name: "plugin not loaded",
+			err:  fmt.Errorf("plugin %q: %w", "p", pluginerr.ErrNotLoaded),
+			want: prefix + ": the plugin is not loaded",
+		},
+		{
+			// The wording used to be the identifier. If it comes back as one,
+			// this fails: a failure that only says "not loaded" in its text is
+			// not classified, because a reworded runtime would silently stop
+			// being recognised.
+			name: "not-loaded wording without the sentinel is not a classification",
+			err:  errors.New(`plugin "p" not loaded`),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+		{
+			name: "unknown transport failure",
+			err:  errors.New("connection reset by peer"),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewClient(&fakeDoer{err: tc.err}, "p").Describe(context.Background())
+			var pe *Error
+			if !errors.As(err, &pe) {
+				t.Fatalf("want a provider error, got %v", err)
+			}
+			if !IsCode(err, CodeTransient) {
+				t.Errorf("the code must stay transient, got %s", pe.Code)
+			}
+			if pe.Message != tc.want {
+				t.Fatalf("message = %q, want %q", pe.Message, tc.want)
+			}
+			if !slices.Contains(allowedTransportMessages, pe.Message) {
+				t.Errorf("%q is not in the allow-list %q", pe.Message, allowedTransportMessages)
+			}
+		})
+	}
+}
+
+// TestClient_TransportFailureNeverPublishesTheErrorText feeds the classifier a
+// trap whose own text carries a filesystem path and a secret, and requires the
+// published message to stay inside the allow-list without either of them. This
+// is the invariant client_test.go's "no leak" case states in one line; here the
+// text is the kind the runtime actually produces.
+func TestClient_TransportFailureNeverPublishesTheErrorText(t *testing.T) {
+	const (
+		path   = "/root/.paca/plugins/com.paca.github/build/module.wasm"
+		secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	)
+	trapped := errors.New("plugin \"com.paca.github\": HandleRequest: wasm error: unreachable\n" +
+		"wasm stack trace:\n\tmalloc failed: wasm error: unreachable\n\topen " + path + " with token " + secret)
+
+	_, err := NewClient(&fakeDoer{err: trapped}, "com.paca.github").Describe(context.Background())
+	var pe *Error
+	if !errors.As(err, &pe) {
+		t.Fatalf("want a provider error, got %v", err)
+	}
+	if !slices.Contains(allowedTransportMessages, pe.Message) {
+		t.Fatalf("%q is not in the allow-list %q", pe.Message, allowedTransportMessages)
+	}
+	for _, leaked := range []string{path, secret, "module.wasm", "wasm stack trace"} {
+		if strings.Contains(pe.Message, leaked) {
+			t.Errorf("the message %q leaks %q", pe.Message, leaked)
+		}
 	}
 }

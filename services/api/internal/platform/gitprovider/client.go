@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+
+	"github.com/Paca-AI/api/internal/platform/pluginerr"
 )
 
 // Doer performs one internal call to a plugin route and returns the HTTP status
@@ -41,7 +44,7 @@ func call[Req, Res any](ctx context.Context, c *Client, op string, req Req) (Res
 	}
 	status, raw, err := c.doer.Do(ctx, c.plugin, "POST", RoutePrefix+"/"+op, body)
 	if err != nil {
-		return zero, &Error{Code: CodeTransient, Message: "provider plugin is unavailable"}
+		return zero, &Error{Code: CodeTransient, Message: transportMessage(err)}
 	}
 	var env Envelope
 	if jerr := json.Unmarshal(raw, &env); jerr != nil {
@@ -60,6 +63,92 @@ func call[Req, Res any](ctx context.Context, c *Client, op string, req Req) (Res
 		return zero, &Error{Code: CodeInternal, Message: "provider returned a malformed result"}
 	}
 	return zero, nil
+}
+
+// unavailableMessage is the fixed leading sentence of every transport failure.
+// It and the failure class around it (CodeTransient, which the HTTP layer maps
+// to GIT_PROVIDER_UNAVAILABLE / 503) are the contract. Only the phrase appended
+// after it varies, and only within the allow-list below.
+const unavailableMessage = "provider plugin is unavailable"
+
+// The fixed cause phrases appended to unavailableMessage, one per shape of
+// transport failure. A phrase is a constant chosen by inspecting the error's
+// shape: the transport error's own text is never copied into the message,
+// because it can carry filesystem paths and wazero internals into an agent
+// transcript.
+const (
+	// causeDeadline: the plugin call outran its budget. A build whose runtime
+	// closes a module on context done produces this shape; master's
+	// RuntimeConfig does not enable that yet (PE-741), so today only a wrapped
+	// context error reaches this phrase — hence the test that pins the mapping.
+	causeDeadline = "the plugin call exceeded its time limit"
+	// causeTrap: the plugin trapped or its module was closed while handling the
+	// call, e.g. "malloc failed: wasm error: unreachable".
+	causeTrap = "the plugin stopped unexpectedly"
+	// causeNotLoaded: the runtime has no instance for this plugin.
+	causeNotLoaded = "the plugin is not loaded"
+	// causeUnclassified: anything else. It says so rather than repeating the old
+	// constant silently, so a deployed 503 shows whether classification ran.
+	causeUnclassified = "the plugin call failed and the cause was not identified"
+)
+
+// allowedTransportMessages is every message transportMessage can produce. It is
+// the whole surface a transport failure may publish: nothing outside this list
+// reaches error_details.provider_message for CodeTransient.
+var allowedTransportMessages = []string{
+	unavailableMessage + ": " + causeDeadline,
+	unavailableMessage + ": " + causeTrap,
+	unavailableMessage + ": " + causeNotLoaded,
+	unavailableMessage + ": " + causeUnclassified,
+}
+
+// transportMessage renders a transport failure as the fixed leading sentence
+// plus the fixed phrase for its shape.
+func transportMessage(err error) string {
+	return unavailableMessage + ": " + transportCause(err)
+}
+
+// transportCause names the shape of a transport failure without publishing any
+// of its text.
+func transportCause(err error) string {
+	// A call that outran the plugin's budget arrives as wazero's "module closed
+	// with context deadline exceeded", which matches context.DeadlineExceeded
+	// through errors.Is.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return causeDeadline
+	}
+	// The caller went away. That is not the plugin's failure shape and not a
+	// timeout, so it stays unclassified rather than borrowing the deadline
+	// phrase.
+	if errors.Is(err, context.Canceled) {
+		return causeUnclassified
+	}
+	// A module that traps or exits reports an exit code. Matching the method
+	// rather than wazero's sys.ExitError type keeps this package free of the
+	// runtime.
+	var exit interface{ ExitCode() uint32 }
+	if errors.As(err, &exit) {
+		// A trap or a crash leaves a non-zero code. Code 0 is a module that
+		// closed without complaining (a clean exit mid-call), which is not a
+		// trap and is not one of the shapes we can name.
+		if exit.ExitCode() != 0 {
+			return causeTrap
+		}
+		return causeUnclassified
+	}
+	// The runtime reports a plugin it has no instance for with this sentinel;
+	// matching the value, never the text, is what keeps the classification
+	// stable when wording changes.
+	if errors.Is(err, pluginerr.ErrNotLoaded) {
+		return causeNotLoaded
+	}
+	// A trapped module without an exit code leaves wazero's trap wrapper.
+	for _, marker := range []string{"wasm error:", "wasm stack trace:"} {
+		if strings.Contains(err.Error(), marker) {
+			return causeTrap
+		}
+	}
+	return causeUnclassified
 }
 
 // IsCode reports whether err is a provider *Error with the given code.
