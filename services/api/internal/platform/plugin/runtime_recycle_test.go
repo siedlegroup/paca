@@ -377,3 +377,28 @@ func TestLoad_RecycleAfterCallsDisabled_KeepsInstanceForever(t *testing.T) {
 		t.Fatal("instance was recycled with the cap disabled")
 	}
 }
+
+// TestTrapCall pins how a fn.Call error is classified. wazero does not observe
+// a caller's context while the module runs (WithCloseOnContextDone is off), so
+// a context error never reaches the call site through the end-to-end tests:
+// this table is the only place the context branch is exercised.
+func TestTrapCall(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"trap", fmt.Errorf("wasm error: unreachable"), true},
+		{"closed", fmt.Errorf("module closed with exit_code(4)"), true},
+		{"canceled", fmt.Errorf("plugin: %w", context.Canceled), false},
+		{"deadline", fmt.Errorf("plugin: %w", context.DeadlineExceeded), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trapCall(tc.err); got != tc.want {
+				t.Fatalf("trapCall(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
