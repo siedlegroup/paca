@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -167,7 +168,24 @@ type pluginInstance struct {
 	mods []api.Module    // every instance, for Shutdown and Close
 	done chan struct{}   // closed once the plugin is unloaded
 
+	// exports names the module's exported functions, read from the compiled
+	// module once, so a lookup never touches an instance that may be closed or
+	// being replaced. nil for a hand-built instance (tests): mod is asked.
+	exports map[string]bool
+	// spawn builds a fresh, initialised instance to replace one wazero closed
+	// after terminating a call; nil for a hand-built instance (tests).
+	spawn  func() (api.Module, error)
+	modsMu sync.Mutex // guards mods against replace
+
 	mu sync.Mutex // serialises calls into mod when pool is nil
+}
+
+// hasExport reports whether the plugin's module exports the named function.
+func (inst *pluginInstance) hasExport(name string) bool {
+	if inst.exports != nil {
+		return inst.exports[name]
+	}
+	return inst.mod.ExportedFunction(name) != nil
 }
 
 // acquire checks an idle instance out of the pool, waiting for one to be
@@ -197,7 +215,36 @@ func (inst *pluginInstance) acquire(ctx context.Context) (api.Module, func(), er
 		return nil, nil, fmt.Errorf("plugin %q not loaded", inst.plugin.Name)
 	default:
 	}
+	// A call that overran MaxCallDuration, or whose caller went away, was
+	// terminated by wazero (WithCloseOnContextDone), and that closes the whole
+	// module. Replace it with a fresh instance of the same compiled module
+	// before handing it out, so one runaway call costs one call, not a pool
+	// slot for good.
+	if m.IsClosed() && inst.spawn != nil {
+		fresh, err := inst.spawn()
+		if err != nil {
+			// Keep the slot (the next caller retries the replacement) rather
+			// than shrinking the pool until a reload.
+			inst.pool <- m
+			return nil, nil, fmt.Errorf("plugin %q: replacing a terminated instance: %w", inst.plugin.Name, err)
+		}
+		inst.replace(m, fresh)
+		m = fresh
+	}
 	return m, func() { inst.pool <- m }, nil
+}
+
+// replace swaps a terminated instance for its replacement in mods, which
+// unload walks to shut every instance down.
+func (inst *pluginInstance) replace(old, fresh api.Module) {
+	inst.modsMu.Lock()
+	defer inst.modsMu.Unlock()
+	for i, m := range inst.mods {
+		if m == old {
+			inst.mods[i] = fresh
+			return
+		}
+	}
 }
 
 // instanceCount is how many WASM instances Load starts for p: the manifest's
@@ -360,7 +407,19 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 	}
 
 	// Build a fresh wazero runtime for this plugin with memory limits.
-	rtCfg := wazero.NewRuntimeConfig()
+	//
+	// WithCloseOnContextDone makes MaxCallDuration (and a cancelled caller)
+	// actually end a call that is executing inside WASM. Without it the
+	// deadline is only noticed by host functions, so a plugin looping or
+	// collecting garbage in its own memory runs on unbounded. Worse, wazero's
+	// generated machine code is never preempted by the Go runtime (wazero
+	// RATIONALE.md, "async Goroutine preemption"), so such a call can hold up
+	// the runtime's stop-the-world phases and freeze the whole API — health
+	// endpoint included — until the call returns or kubelet kills the process.
+	// With the option on, wazero inserts periodic checks that leave native
+	// code: they enforce the deadline and give the scheduler a point to
+	// preempt. A terminated call closes its module; acquire replaces it.
+	rtCfg := wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
 	if r.limits.MaxMemoryPages > 0 {
 		rtCfg = rtCfg.WithMemoryLimitPages(r.limits.MaxMemoryPages)
 	}
@@ -394,42 +453,66 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 	// context, never through the module name, so the suffix is invisible to
 	// them.
 	n := instanceCount(p, r.limits)
-	mods := make([]api.Module, 0, n)
-	fail := func(err error) error {
-		for _, m := range mods {
-			_ = m.Close(ctx)
-		}
-		_ = wasmRT.Close(ctx)
-		return err
-	}
-	for i := 0; i < n; i++ {
+	// spawn instantiates one more copy of the compiled module and runs its
+	// Init: for the initial instances here and, later, to replace an instance
+	// wazero closed after terminating a call. It uses its own context, never a
+	// caller's, so a replacement is not torn down by the request that needed it.
+	var generation atomic.Int64
+	spawn := func() (api.Module, error) {
 		name := p.Name
-		if i > 0 {
-			name = fmt.Sprintf("%s#%d", p.Name, i)
+		if g := generation.Add(1) - 1; g > 0 {
+			name = fmt.Sprintf("%s#%d", p.Name, g)
 		}
-		mod, err := wasmRT.InstantiateModule(ctx, compiled, moduleConfig(name))
+		mod, err := wasmRT.InstantiateModule(context.Background(), compiled, moduleConfig(name))
 		if err != nil {
-			return fail(fmt.Errorf("runtime load %q: instantiate: %w", p.Name, err))
+			return nil, fmt.Errorf("instantiate: %w", err)
 		}
-		mods = append(mods, mod)
-
 		// Call Init if exported.
 		if fn := mod.ExportedFunction("Init"); fn != nil {
-			callCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
+			callCtx, cancel := context.WithTimeout(context.Background(), r.limits.MaxCallDuration)
 			results, callErr := fn.Call(callCtx)
 			cancel()
 			if callErr != nil {
-				return fail(fmt.Errorf("runtime load %q: Init: %w", p.Name, callErr))
+				_ = mod.Close(context.Background())
+				return nil, fmt.Errorf("calling Init: %w", callErr)
 			}
 			if len(results) > 0 && results[0] != 0 {
-				return fail(fmt.Errorf("runtime load %q: Init returned status %d", p.Name, results[0]))
+				_ = mod.Close(context.Background())
+				return nil, fmt.Errorf("calling Init: returned status %d", results[0])
 			}
 		}
+		return mod, nil
 	}
 
+	mods := make([]api.Module, 0, n)
+	for i := 0; i < n; i++ {
+		mod, err := spawn()
+		if err != nil {
+			for _, m := range mods {
+				_ = m.Close(ctx)
+			}
+			_ = wasmRT.Close(ctx)
+			return fmt.Errorf("runtime load %q: %w", p.Name, err)
+		}
+		mods = append(mods, mod)
+	}
+
+	exports := make(map[string]bool)
+	for name := range compiled.ExportedFunctions() {
+		exports[name] = true
+	}
 	inst := &pluginInstance{
-		plugin: p, mod: mods[0], rt: wasmRT,
+		plugin: p, mod: mods[0], rt: wasmRT, exports: exports,
 		mods: mods, pool: make(chan api.Module, n), done: make(chan struct{}),
+	}
+	inst.spawn = func() (api.Module, error) {
+		mod, err := spawn()
+		if err != nil {
+			r.log.Error("plugin: replacing terminated instance failed", "name", p.Name, "error", err)
+			return nil, err
+		}
+		r.log.Warn("plugin: replaced an instance closed after a call overran its deadline or was cancelled", "name", p.Name)
+		return mod, nil
 	}
 	for _, m := range mods {
 		inst.pool <- m
@@ -558,7 +641,7 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 		return nil, fmt.Errorf("%w: plugin %q: %s payload of %d bytes exceeds limit of %d bytes", ErrPayloadTooLarge, pluginName, exportName, len(payload), maxBytes)
 	}
 
-	if inst.mod.ExportedFunction(exportName) == nil {
+	if !inst.hasExport(exportName) {
 		return nil, fmt.Errorf("plugin %q: %s not exported", pluginName, exportName)
 	}
 
@@ -683,8 +766,7 @@ func (r *Runtime) DeliverEvent(ctx context.Context, topic string, payload any, o
 // and is reported as having handled the event, exactly as before. retryable
 // says whether running the event again could do better.
 func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic string, data []byte) (retryable bool, err error) {
-	fn := inst.mod.ExportedFunction("HandleEvent")
-	if fn == nil {
+	if !inst.hasExport("HandleEvent") {
 		return false, nil
 	}
 
@@ -700,7 +782,7 @@ func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic
 		return ctx.Err() != nil, aerr
 	}
 	defer release()
-	fn = mod.ExportedFunction("HandleEvent")
+	fn := mod.ExportedFunction("HandleEvent")
 	defer func() {
 		resetFn := mod.ExportedFunction("ResetAllocator")
 		if resetFn == nil {

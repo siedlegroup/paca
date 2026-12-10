@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,7 +69,7 @@ func (g *gatedTransport) waitStarted(t *testing.T, n int) {
 
 // loadPooledFetchPlugin loads the fetch fixture with the given manifest
 // concurrency and runtime instance cap, behind transport.
-func loadPooledFetchPlugin(t *testing.T, concurrency, maxInstances int, transport http.RoundTripper) *Runtime {
+func loadPooledFetchPlugin(t *testing.T, concurrency, maxInstances int, transport http.RoundTripper, tune ...func(*ResourceLimits)) *Runtime {
 	t.Helper()
 	wasmBytes, err := os.ReadFile(buildFetchFixture(t))
 	if err != nil {
@@ -84,6 +85,9 @@ func loadPooledFetchPlugin(t *testing.T, concurrency, maxInstances int, transpor
 	}
 	limits := DefaultResourceLimits()
 	limits.MaxInstances = maxInstances
+	for _, f := range tune {
+		f(&limits)
+	}
 	rt := NewRuntime(newLocalStore(StoreConfig{WASMDir: dir}),
 		HostServices{HTTPClient: &http.Client{Transport: transport}},
 		limits, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -279,4 +283,75 @@ func TestPool_UnloadDrainsInFlightAndWakesWaiters(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Unload did not finish after the in-flight call returned")
 	}
+}
+
+// A call that never leaves WASM is ended at MaxCallDuration instead of running
+// on, and the instance wazero closed with it is replaced, so the next call
+// works on the same single-instance pool.
+func TestPool_RunawayCallIsTerminatedAndInstanceReplaced(t *testing.T) {
+	g := newGatedTransport()
+	close(g.gate)
+	rt := loadPooledFetchPlugin(t, 1, 4, g, func(l *ResourceLimits) { l.MaxCallDuration = 300 * time.Millisecond })
+	t.Cleanup(func() { rt.Unload(context.Background(), fetchPluginName) })
+	inst := instanceFor(rt, fetchPluginName)
+	original := inst.mods[0]
+
+	start := time.Now()
+	_, err := rt.callExport(context.Background(), fetchPluginName, "Spin", []byte("x"))
+	if err == nil {
+		t.Fatal("Spin returned without error; want the deadline to terminate it")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("runaway call ran %v, want about the 300ms MaxCallDuration", elapsed)
+	}
+	if !original.IsClosed() {
+		t.Fatal("terminated instance is still open")
+	}
+
+	env, err := callPooledFetch(context.Background(), rt)
+	if err != nil || env.Status != http.StatusOK {
+		t.Fatalf("call after the runaway one: env=%+v err=%v", env, err)
+	}
+	inst.modsMu.Lock()
+	replaced := inst.mods[0]
+	inst.modsMu.Unlock()
+	if replaced == original || replaced.IsClosed() {
+		t.Fatal("pool did not replace the terminated instance with a fresh one")
+	}
+}
+
+// While a plugin call spins inside WASM, the host Go runtime must keep
+// working: a garbage collection (which has to stop the world) completes and
+// other goroutines keep running. Without WithCloseOnContextDone the generated
+// machine code is never preempted and runtime.GC() waits for the call.
+func TestPool_RunawayCallDoesNotStallTheGoRuntime(t *testing.T) {
+	g := newGatedTransport()
+	close(g.gate)
+	rt := loadPooledFetchPlugin(t, 1, 4, g, func(l *ResourceLimits) { l.MaxCallDuration = 4 * time.Second })
+	t.Cleanup(func() { rt.Unload(context.Background(), fetchPluginName) })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = rt.callExport(context.Background(), fetchPluginName, "Spin", []byte("x"))
+	}()
+	time.Sleep(200 * time.Millisecond) // let the call enter its loop
+
+	gcDone := make(chan time.Duration, 1)
+	go func() {
+		s := time.Now()
+		runtime.GC()
+		gcDone <- time.Since(s)
+	}()
+	select {
+	case d := <-gcDone:
+		if d > time.Second {
+			t.Errorf("runtime.GC took %v while a plugin call was spinning", d)
+		}
+	case <-done:
+		t.Fatal("GC only completed after the plugin call ended: the runtime was stalled")
+	case <-time.After(3 * time.Second):
+		t.Fatal("runtime.GC still blocked 3s into a spinning plugin call")
+	}
+	<-done
 }
