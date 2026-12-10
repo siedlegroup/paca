@@ -174,6 +174,67 @@ describe("PacaAPIClient – error handling", () => {
 		);
 	});
 
+	it("surfaces the provider's own message from error_details on a 503", async () => {
+		vi.stubGlobal(
+			"fetch",
+			mockFetchError(
+				503,
+				JSON.stringify({
+					error: "the Git provider is temporarily unavailable",
+					error_code: "GIT_PROVIDER_UNAVAILABLE",
+					error_details: {
+						provider_message:
+							"plugin execution error: write HandleRequest payload: plugin: malloc failed: wasm error: unreachable",
+					},
+				}),
+			),
+		);
+		const err = await makeClient()
+			.gitRepo("GET", "proj-1", "repo-1", "/issues", {
+				query: { state: "open" },
+			})
+			.catch((e: unknown) => e as Error);
+		expect(err.message).toBe(
+			"the Git provider is temporarily unavailable (HTTP 503) — provider said: plugin execution error: write HandleRequest payload: plugin: malloc failed: wasm error: unreachable",
+		);
+	});
+
+	it("leaves the fixed text alone when the 503 carries no provider message", async () => {
+		vi.stubGlobal(
+			"fetch",
+			mockFetchError(
+				503,
+				JSON.stringify({
+					error: "the Git provider is temporarily unavailable",
+					error_code: "GIT_PROVIDER_UNAVAILABLE",
+				}),
+			),
+		);
+		await expect(
+			makeClient().gitRepo("GET", "proj-1", "repo-1", "/issues"),
+		).rejects.toThrow(
+			"the Git provider is temporarily unavailable (HTTP 503)",
+		);
+	});
+
+	it("ignores a blank provider message", async () => {
+		vi.stubGlobal(
+			"fetch",
+			mockFetchError(
+				503,
+				JSON.stringify({
+					error: "the Git provider is temporarily unavailable",
+					error_details: { provider_message: "   " },
+				}),
+			),
+		);
+		await expect(
+			makeClient().gitRepo("GET", "proj-1", "repo-1", "/issues"),
+		).rejects.toThrow(
+			"the Git provider is temporarily unavailable (HTTP 503)",
+		);
+	});
+
 	it("resolves on 204 No Content without parsing JSON", async () => {
 		vi.stubGlobal("fetch", mockFetchNoContent());
 		const client = makeClient();

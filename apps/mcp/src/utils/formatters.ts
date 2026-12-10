@@ -50,6 +50,12 @@ export function formatToolError(error: unknown): string {
  * ("you don't have permission to do that") rather than looking like a server
  * malfunction the agent might retry. Falls back to the raw status/body when
  * the response isn't that JSON shape (e.g. a proxy error page).
+ *
+ * `error_details.provider_message` is appended when the backend sends it: a
+ * Git provider 503 keeps a fixed, deliberately vague `error` and carries the
+ * plugin's own words (masked and capped by core) in that field. Dropping it
+ * left every agent reading "the Git provider is temporarily unavailable"
+ * with nothing to act on or report.
  */
 export function formatApiRequestError(
 	status: number,
@@ -57,6 +63,7 @@ export function formatApiRequestError(
 	errorText: string,
 ): string {
 	let apiMessage: string | undefined;
+	let providerMessage: string | undefined;
 	try {
 		const parsed = JSON.parse(errorText);
 		if (
@@ -65,15 +72,28 @@ export function formatApiRequestError(
 			typeof parsed.error === "string"
 		) {
 			apiMessage = parsed.error;
+			const details = parsed.error_details;
+			if (
+				details &&
+				typeof details === "object" &&
+				typeof details.provider_message === "string" &&
+				details.provider_message.trim() !== ""
+			) {
+				providerMessage = details.provider_message.trim();
+			}
 		}
 	} catch {
 		// Not the JSON error envelope — fall through to the raw-text format below.
 	}
 
 	if (apiMessage) {
-		return status === 403
-			? `Permission denied: ${apiMessage}`
-			: `${apiMessage} (HTTP ${status})`;
+		const message =
+			status === 403
+				? `Permission denied: ${apiMessage}`
+				: `${apiMessage} (HTTP ${status})`;
+		return providerMessage
+			? `${message} — provider said: ${providerMessage}`
+			: message;
 	}
 
 	return `API request failed: ${status} ${statusText} - ${errorText}`;
