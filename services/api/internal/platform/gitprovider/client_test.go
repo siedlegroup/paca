@@ -8,6 +8,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tetratelabs/wazero/sys"
+
+	"github.com/Paca-AI/api/internal/platform/pluginerr"
 )
 
 type fakeDoer struct {
@@ -166,14 +170,6 @@ func TestClient_DescribeIdentity(t *testing.T) {
 	}
 }
 
-// exitErrorStub has the shape of wazero's sys.ExitError: an error carrying the
-// exit code a module closed or trapped with. The classifier matches the shape
-// (the method), not the runtime type, so this package never imports the runtime.
-type exitErrorStub struct{ code uint32 }
-
-func (e exitErrorStub) Error() string    { return fmt.Sprintf("module closed with exit_code(%d)", e.code) }
-func (e exitErrorStub) ExitCode() uint32 { return e.code }
-
 // TestClient_TransportFailureNamesItsShape pins the bounded classification: an
 // unavailable plugin keeps the fixed leading sentence and appends one fixed
 // phrase chosen from the error's shape, so a 503 says which kind of failure it
@@ -186,28 +182,40 @@ func TestClient_TransportFailureNamesItsShape(t *testing.T) {
 		want string
 	}{
 		{
-			name: "call deadline overrun",
+			// Wazero's real deadline shape, wrapped the way callExport wraps it:
+			// errors.Is must still reach context.DeadlineExceeded through %w.
+			name: "call deadline overrun, as wazero reports it",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(sys.ExitCodeDeadlineExceeded)),
+			want: prefix + ": the plugin call exceeded its time limit",
+		},
+		{
+			name: "call deadline overrun, as a plain context error",
 			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", context.DeadlineExceeded),
 			want: prefix + ": the plugin call exceeded its time limit",
 		},
 		{
 			name: "caller cancelled the call, so no timeout is claimed",
-			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", context.Canceled),
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(sys.ExitCodeContextCanceled)),
 			want: prefix + ": the plugin call failed and the cause was not identified",
 		},
 		{
-			name: "plugin trapped",
+			name: "plugin trapped, as wazero reports it",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(2)),
+			want: prefix + ": the plugin stopped unexpectedly",
+		},
+		{
+			name: "trap text with no exit code",
 			err:  errors.New("plugin \"p\": HandleRequest: wasm error: unreachable\nwasm stack trace:\n\tmalloc"),
 			want: prefix + ": the plugin stopped unexpectedly",
 		},
 		{
-			name: "module closed with an exit code",
-			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", exitErrorStub{code: 2}),
-			want: prefix + ": the plugin stopped unexpectedly",
+			name: "module closed cleanly with exit code 0 is not a trap",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", sys.NewExitError(0)),
+			want: prefix + ": the plugin call failed and the cause was not identified",
 		},
 		{
 			name: "plugin not loaded",
-			err:  errors.New(`plugin "p" not loaded`),
+			err:  fmt.Errorf("plugin %q: %w", "p", pluginerr.ErrNotLoaded),
 			want: prefix + ": the plugin is not loaded",
 		},
 		{

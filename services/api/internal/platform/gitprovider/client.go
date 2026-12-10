@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/Paca-AI/api/internal/platform/pluginerr"
 )
 
 // Doer performs one internal call to a plugin route and returns the HTTP status
@@ -75,8 +77,10 @@ const unavailableMessage = "provider plugin is unavailable"
 // because it can carry filesystem paths and wazero internals into an agent
 // transcript.
 const (
-	// causeDeadline: the plugin call outran its budget (wazero closes the module
-	// with a deadline exit code).
+	// causeDeadline: the plugin call outran its budget. A build whose runtime
+	// closes a module on context done produces this shape; master's
+	// RuntimeConfig does not enable that yet (PE-741), so today only a wrapped
+	// context error reaches this phrase — hence the test that pins the mapping.
 	causeDeadline = "the plugin call exceeded its time limit"
 	// causeTrap: the plugin trapped or its module was closed while handling the
 	// call, e.g. "malloc failed: wasm error: unreachable".
@@ -124,16 +128,23 @@ func transportCause(err error) string {
 	// runtime.
 	var exit interface{ ExitCode() uint32 }
 	if errors.As(err, &exit) {
-		return causeTrap
+		// A trap or a crash leaves a non-zero code. Code 0 is a module that
+		// closed without complaining (a clean exit mid-call), which is not a
+		// trap and is not one of the shapes we can name.
+		if exit.ExitCode() != 0 {
+			return causeTrap
+		}
+		return causeUnclassified
 	}
-	text := err.Error()
-	// The runtime reports a plugin with no loaded instance in this wording.
-	if strings.Contains(text, "not loaded") {
+	// The runtime reports a plugin it has no instance for with this sentinel;
+	// matching the value, never the text, is what keeps the classification
+	// stable when wording changes.
+	if errors.Is(err, pluginerr.ErrNotLoaded) {
 		return causeNotLoaded
 	}
 	// A trapped module without an exit code leaves wazero's trap wrapper.
 	for _, marker := range []string{"wasm error:", "wasm stack trace:"} {
-		if strings.Contains(text, marker) {
+		if strings.Contains(err.Error(), marker) {
 			return causeTrap
 		}
 	}

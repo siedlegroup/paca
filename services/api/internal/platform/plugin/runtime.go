@@ -28,6 +28,7 @@ import (
 	"github.com/Paca-AI/api/internal/platform/authz/iam"
 	"github.com/Paca-AI/api/internal/platform/cache"
 	"github.com/Paca-AI/api/internal/platform/netguard"
+	"github.com/Paca-AI/api/internal/platform/pluginerr"
 )
 
 // ErrPayloadTooLarge is wrapped into the error callExport returns when a
@@ -449,7 +450,10 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	inst, ok := r.plugins[pluginName]
 	r.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("plugin %q not loaded", pluginName)
+		// Wrapped as a sentinel, not a text match: callers such as the git
+		// provider client classify a failure with errors.Is and never read the
+		// text.
+		return nil, fmt.Errorf("plugin %q: %w", pluginName, pluginerr.ErrNotLoaded)
 	}
 
 	if maxBytes := r.limits.MaxRequestBodyBytes; maxBytes > 0 && int64(len(payload)) > maxBytes {
