@@ -53,6 +53,38 @@ type ResourceLimits struct {
 	// would otherwise leave the plugin instance permanently unable to serve
 	// any further request.  0 means "no limit".
 	MaxRequestBodyBytes int64
+	// RecycleAfterCalls retires a plugin instance after it has served this
+	// many calls, replacing it with a fresh instance of the same module on
+	// the next call. Publishing plugins may leak memory or degrade only
+	// with use; without a cap such an instance lives until the process
+	// restarts. 0 disables the cap.
+	RecycleAfterCalls uint64
+}
+
+// defaultRecycleAfterCalls is the RecycleAfterCalls default: high enough that
+// a healthy instance is never replaced in practice, low enough that a slow
+// leak cannot outlive a normal deployment.
+const defaultRecycleAfterCalls uint64 = 10000
+
+// ParseRecycleAfterCalls parses PLUGINS_RECYCLE_AFTER_CALLS. "" yields the
+// default; "off" (any case), "0" and any negative number disable the cap; a
+// positive integer sets it; anything else is an error.
+func ParseRecycleAfterCalls(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return defaultRecycleAfterCalls, nil
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid call cap %q: %w", s, err)
+	}
+	if n <= 0 {
+		return 0, nil
+	}
+	return uint64(n), nil
 }
 
 // DefaultResourceLimits returns conservative defaults for plugin execution.
@@ -61,6 +93,7 @@ func DefaultResourceLimits() ResourceLimits {
 		MaxCallDuration:     5 * time.Second,
 		MaxMemoryPages:      1024,            // 64 MiB
 		MaxRequestBodyBytes: 1 * 1024 * 1024, // 1 MiB — keep in sync with plugin-sdk-go's mallocBuffer size
+		RecycleAfterCalls:   defaultRecycleAfterCalls,
 	}
 }
 
@@ -147,6 +180,16 @@ type pluginInstance struct {
 	mod    api.Module
 	rt     wazero.Runtime
 	mu     sync.Mutex // serialises calls into the WASM module
+	wasm   []byte     // module bytes, kept to rebuild the instance
+
+	// calls counts calls served by this instance, for RecycleAfterCalls. Only
+	// touched while mu is held.
+	calls uint64
+	// recycle is set when a call failed in a way the per-call ResetAllocator
+	// cannot repair. The failing caller does not act on it: the instance is
+	// replaced by the next caller, before it takes mu (see replaceIfMarked).
+	// Guarded by mu.
+	recycle bool
 }
 
 // Runtime manages the lifecycle of all installed plugin WASM modules.
@@ -295,58 +338,10 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 		return fmt.Errorf("runtime load %q: %w", p.Name, err)
 	}
 
-	// Build a fresh wazero runtime for this plugin with memory limits.
-	rtCfg := wazero.NewRuntimeConfig()
-	if r.limits.MaxMemoryPages > 0 {
-		rtCfg = rtCfg.WithMemoryLimitPages(r.limits.MaxMemoryPages)
-	}
-	wasmRT := wazero.NewRuntimeWithConfig(ctx, rtCfg)
-
-	// Instantiate WASI to support common I/O syscalls used by SDK helpers.
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, wasmRT); err != nil {
-		_ = wasmRT.Close(ctx)
-		return fmt.Errorf("runtime load %q: wasi: %w", p.Name, err)
-	}
-
-	// Register the paca host module with all host function bridges.
-	if err := r.registerHostModule(ctx, wasmRT, p); err != nil {
-		_ = wasmRT.Close(ctx)
-		return fmt.Errorf("runtime load %q: host module: %w", p.Name, err)
-	}
-
-	// Compile + instantiate the plugin module.
-	compiled, err := wasmRT.CompileModule(ctx, wasmBytes)
+	inst, err := r.spawn(ctx, p, wasmBytes)
 	if err != nil {
-		_ = wasmRT.Close(ctx)
-		return fmt.Errorf("runtime load %q: compile: %w", p.Name, err)
+		return fmt.Errorf("runtime load %q: %w", p.Name, err)
 	}
-	// For WASI reactor builds, _initialize must be called before exported
-	// functions (moduleConfig sets it as the start function, and also wires the
-	// real clock and a real random source).
-	mod, err := wasmRT.InstantiateModule(ctx, compiled, moduleConfig(p.Name))
-	if err != nil {
-		_ = wasmRT.Close(ctx)
-		return fmt.Errorf("runtime load %q: instantiate: %w", p.Name, err)
-	}
-
-	// Call Init if exported.
-	if fn := mod.ExportedFunction("Init"); fn != nil {
-		callCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
-		results, callErr := fn.Call(callCtx)
-		cancel()
-		if callErr != nil {
-			_ = mod.Close(ctx)
-			_ = wasmRT.Close(ctx)
-			return fmt.Errorf("runtime load %q: Init: %w", p.Name, callErr)
-		}
-		if len(results) > 0 && results[0] != 0 {
-			_ = mod.Close(ctx)
-			_ = wasmRT.Close(ctx)
-			return fmt.Errorf("runtime load %q: Init returned status %d", p.Name, results[0])
-		}
-	}
-
-	inst := &pluginInstance{plugin: p, mod: mod, rt: wasmRT}
 
 	r.mu.Lock()
 	if existing, ok := r.plugins[p.Name]; ok {
@@ -358,6 +353,210 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 
 	r.log.Info("plugin loaded", "name", p.Name, "version", p.Version)
 	return nil
+}
+
+// spawn builds a new instance of p from its wasm bytes: a fresh wazero
+// runtime with the memory limit, WASI, the host module, the module itself and
+// its Init call. It returns an instance that is not yet in r.plugins.
+//
+// Recycling needs this to be separate from Load: a replacement re-compiles the
+// module (wazero binds compiled code to the engine of the runtime that
+// compiled it, so a CompiledModule cannot be instantiated on a new runtime --
+// "source module must be compiled before instantiation"), and it must not go
+// through the store again for bytes we already hold.
+func (r *Runtime) spawn(ctx context.Context, p plugindom.Plugin, wasmBytes []byte) (*pluginInstance, error) {
+	// Build a fresh wazero runtime for this plugin with memory limits.
+	rtCfg := wazero.NewRuntimeConfig()
+	if r.limits.MaxMemoryPages > 0 {
+		rtCfg = rtCfg.WithMemoryLimitPages(r.limits.MaxMemoryPages)
+	}
+	wasmRT := wazero.NewRuntimeWithConfig(ctx, rtCfg)
+
+	// Instantiate WASI to support common I/O syscalls used by SDK helpers.
+	if _, err := wasi_snapshot_preview1.Instantiate(ctx, wasmRT); err != nil {
+		_ = wasmRT.Close(ctx)
+		return nil, fmt.Errorf("wasi: %w", err)
+	}
+
+	// Register the paca host module with all host function bridges.
+	if err := r.registerHostModule(ctx, wasmRT, p); err != nil {
+		_ = wasmRT.Close(ctx)
+		return nil, fmt.Errorf("host module: %w", err)
+	}
+
+	// Compile + instantiate the plugin module.
+	compiled, err := wasmRT.CompileModule(ctx, wasmBytes)
+	if err != nil {
+		_ = wasmRT.Close(ctx)
+		return nil, fmt.Errorf("compile: %w", err)
+	}
+	// For WASI reactor builds, _initialize must be called before exported
+	// functions (moduleConfig sets it as the start function, and also wires the
+	// real clock and a real random source).
+	mod, err := wasmRT.InstantiateModule(ctx, compiled, moduleConfig(p.Name))
+	if err != nil {
+		_ = wasmRT.Close(ctx)
+		return nil, fmt.Errorf("instantiate: %w", err)
+	}
+
+	// Call Init if exported.
+	if fn := mod.ExportedFunction("Init"); fn != nil {
+		callCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
+		results, callErr := fn.Call(callCtx)
+		cancel()
+		if callErr != nil {
+			_ = mod.Close(ctx)
+			_ = wasmRT.Close(ctx)
+			return nil, fmt.Errorf("init: %w", callErr)
+		}
+		if len(results) > 0 && results[0] != 0 {
+			_ = mod.Close(ctx)
+			_ = wasmRT.Close(ctx)
+			return nil, fmt.Errorf("init returned status %d", results[0])
+		}
+	}
+
+	return &pluginInstance{plugin: p, mod: mod, rt: wasmRT, wasm: wasmBytes}, nil
+}
+
+// recyclableCall reports whether err leaves the instance unusable.
+//
+// writeToMemory's malloc call is the only host->guest call that decides from
+// the plugin's own allocator state, and it is the one the reported failure came
+// from: `plugin "com.paca.github": write HandleRequest payload: plugin: malloc
+// failed: wasm error: unreachable`. Once that happens the module cannot serve
+// another call -- either the trap closed it (later calls report `module closed
+// with exit_code(4)`) or its allocator state is gone -- and ResetAllocator runs
+// inside the same dead module, so it cannot repair it. Everything else is
+// deliberately not recyclable here:
+//
+//   - a wazero memory-bounds failure ("memory write out of bounds") is
+//     repaired by the per-call ResetAllocator;
+//   - a deadline or cancellation is not a trap: the runtime is built without
+//     WithCloseOnContextDone, so the module stays usable;
+//   - the ErrPayloadTooLarge pre-check and "not exported" never reach a call.
+func recyclableCall(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "plugin: malloc failed")
+}
+
+// trapCall reports whether an error from fn.Call may have left the module
+// unusable. Any failure is treated as a trap except a context error: a
+// deadline or cancellation is the caller's, the module keeps running, and
+// retiring the instance for it would turn one slow call into a recompile.
+func trapCall(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// acquire returns the instance that should serve a call, with inst.mu held.
+//
+// The first replacement check runs before the lock, so a call already in
+// flight on the old instance is never swapped out from under it. Callers
+// queued on inst.mu behind the call that poisoned it must not each be served by
+// it, so the mark is checked again once the lock is held; if it is set, the
+// caller releases the lock and takes the replacement. A replacement is tried
+// once here. If that fails the old instance serves the call and fails on its
+// own terms, as it did before recycling existed.
+func (r *Runtime) acquire(ctx context.Context, inst *pluginInstance) *pluginInstance {
+	inst = r.replaceIfMarked(ctx, inst)
+	inst.mu.Lock()
+	if r.recycleReasonLocked(inst) == "" {
+		return inst
+	}
+	inst.mu.Unlock()
+	inst = r.replaceIfMarked(ctx, inst)
+	inst.mu.Lock()
+	return inst
+}
+
+// markRecycled records that the instance must not serve another call. Caller
+// must hold inst.mu.
+func (inst *pluginInstance) markRecycled() {
+	inst.recycle = true
+}
+
+// replaceIfMarked swaps a recycled instance for a fresh one, and also applies
+// the RecycleAfterCalls cap. It is called by a caller that has found inst in
+// r.plugins but has not yet taken inst.mu, so it can never race a call in
+// flight. It returns the instance the caller should use.
+//
+// A replacement is prepared before it is swapped in: if it cannot be created,
+// the old instance stays in place and this returns it, so the caller fails on
+// the real problem (a dead module) rather than on a second one.
+func (r *Runtime) replaceIfMarked(ctx context.Context, inst *pluginInstance) *pluginInstance {
+	reason := r.recycleReason(inst)
+	if reason == "" {
+		return inst
+	}
+	return r.replace(ctx, inst, reason)
+}
+
+// recycleReason says why inst must be replaced, or "" if it need not be. It
+// takes inst.mu, so a caller must not hold it (dispatchEvent releases the
+// lock before calling replaceIfMarked).
+func (r *Runtime) recycleReason(inst *pluginInstance) string {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	return r.recycleReasonLocked(inst)
+}
+
+// recycleReasonLocked is recycleReason for a caller that already holds inst.mu.
+func (r *Runtime) recycleReasonLocked(inst *pluginInstance) string {
+	if inst.recycle {
+		return "unrecoverable call"
+	}
+	if cap := r.limits.RecycleAfterCalls; cap > 0 && inst.calls >= cap {
+		return "call cap reached"
+	}
+	return ""
+}
+
+// replace prepares a fresh instance and swaps it in for inst. See
+// replaceIfMarked for the contract.
+func (r *Runtime) replace(ctx context.Context, inst *pluginInstance, reason string) *pluginInstance {
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Another caller may have replaced it while we waited.
+	current, ok := r.plugins[inst.plugin.Name]
+	if !ok || current != inst {
+		if ok {
+			return current
+		}
+		return inst
+	}
+
+	replacement, err := r.spawn(ctx, inst.plugin, inst.wasm)
+	if err != nil {
+		r.log.Error("plugin: could not prepare a replacement instance; keeping the current one",
+			"name", inst.plugin.Name, "reason", reason, "error", err)
+		return inst
+	}
+
+	// Swap first, then retire the old instance in the background. Closing
+	// takes inst.mu, so it waits for any call still unwinding out of the
+	// instance instead of interrupting it: a module closed under a running
+	// call is a use-after-free. Closing is done once, here, and never again
+	// -- wazero's module reference count panics on a double close.
+	r.plugins[inst.plugin.Name] = replacement
+	go func() {
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		if fn := inst.mod.ExportedFunction("Shutdown"); fn != nil && !inst.mod.IsClosed() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), r.limits.MaxCallDuration)
+			_, _ = fn.Call(shutCtx)
+			cancel()
+		}
+		_ = inst.mod.Close(context.Background())
+		_ = inst.rt.Close(context.Background())
+	}()
+	r.log.Info("plugin: instance replaced", "name", inst.plugin.Name, "reason", reason)
+	return replacement
 }
 
 // registerAutomationNodesLocked adds p's manifest.Automation entries to the
@@ -456,18 +655,20 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 		return nil, fmt.Errorf("%w: plugin %q: %s payload of %d bytes exceeds limit of %d bytes", ErrPayloadTooLarge, pluginName, exportName, len(payload), maxBytes)
 	}
 
+	// Serve the call on a fresh instance if the previous one was poisoned by
+	// an unrecoverable call or has reached the call cap, and take the
+	// per-instance lock. wazero module calls are not safe to interleave: two
+	// concurrent malloc calls into the same instance can race on the
+	// plugin's bump-allocator cursor the same way an oversized payload does
+	// below. The lock is held for the entire interaction, including the
+	// initial write, and released by the defer below.
+	inst = r.acquire(ctx, inst)
+	defer inst.mu.Unlock()
+
 	fn := inst.mod.ExportedFunction(exportName)
 	if fn == nil {
 		return nil, fmt.Errorf("plugin %q: %s not exported", pluginName, exportName)
 	}
-
-	// Hold the per-instance lock for the entire interaction, including the
-	// initial write. wazero module calls are not safe to interleave: two
-	// concurrent malloc calls into the same instance can race on the
-	// plugin's bump-allocator cursor the same way an oversized payload does
-	// below.
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
 
 	// Always give the plugin's allocator a chance to reset, even if a step
 	// below fails. A plugin's malloc export is a bump allocator with no
@@ -475,7 +676,9 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	// write that the host rejects as out-of-bounds still leaves that cursor
 	// corrupted. Without this reset, every later call computes addresses
 	// from the corrupted cursor and fails too, permanently "poisoning" the
-	// instance after a single oversized request.
+	// instance after a single oversized request. The reset runs before the
+	// lock is released (the defers run last-in first-out), so no other
+	// caller can allocate between the call and the reset.
 	defer func() {
 		resetFn := inst.mod.ExportedFunction("ResetAllocator")
 		if resetFn == nil {
@@ -489,6 +692,9 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	// Write the request payload into the plugin's linear memory.
 	ptrLen, err := writeToMemory(inst.mod, payload)
 	if err != nil {
+		if recyclableCall(err) {
+			inst.markRecycled()
+		}
 		return nil, fmt.Errorf("plugin %q: write %s payload: %w", pluginName, exportName, err)
 	}
 
@@ -497,8 +703,12 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	cancel()
 
 	if callErr != nil {
+		if trapCall(callErr) {
+			inst.markRecycled()
+		}
 		return nil, fmt.Errorf("plugin %q: %s: %w", pluginName, exportName, callErr)
 	}
+	inst.calls++
 	if len(results) < 1 {
 		return nil, fmt.Errorf("plugin %q: %s returned wrong number of values", pluginName, exportName)
 	}
@@ -579,43 +789,65 @@ func (r *Runtime) DeliverEvent(ctx context.Context, topic string, payload any, o
 // and is reported as having handled the event, exactly as before. retryable
 // says whether running the event again could do better.
 func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic string, data []byte) (retryable bool, err error) {
-	fn := inst.mod.ExportedFunction("HandleEvent")
-	if fn == nil {
-		return false, nil
-	}
-
 	if maxBytes := r.limits.MaxRequestBodyBytes; maxBytes > 0 && int64(len(data)) > maxBytes {
 		r.log.Warn("plugin: event payload exceeds size limit, dropping",
 			"name", inst.plugin.Name, "topic", topic, "size", len(data), "limit", maxBytes)
 		return false, fmt.Errorf("event payload of %d bytes exceeds the %d byte limit", len(data), maxBytes)
 	}
 
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
+	// Take the lock on the instance that will actually serve this delivery:
+	// a poisoned or capped instance is replaced first, and a caller queued
+	// behind a trapping call re-checks the mark once it holds the lock (see
+	// acquire).
+	inst = r.acquire(ctx, inst)
+	fn := inst.mod.ExportedFunction("HandleEvent")
+	if fn == nil {
+		inst.mu.Unlock()
+		return false, nil
+	}
+
+	// A trapped malloc leaves the instance unusable, and unlike callExport
+	// there is no next caller to pay for the swap: this delivery replaces the
+	// instance itself. The order of the deferred work matters. The reset runs
+	// first, while inst.mu is still held, so no other caller can allocate
+	// between the call and the reset. Then the lock is released, and only then
+	// is the instance replaced, because replaceIfMarked takes inst.mu itself.
 	defer func() {
 		resetFn := inst.mod.ExportedFunction("ResetAllocator")
-		if resetFn == nil {
-			return
+		if resetFn != nil {
+			resetCtx, cancel := context.WithTimeout(context.Background(), r.limits.MaxCallDuration)
+			_, _ = resetFn.Call(resetCtx) // Best-effort; ignore errors
+			cancel()
 		}
-		resetCtx, cancel := context.WithTimeout(context.Background(), r.limits.MaxCallDuration)
-		_, _ = resetFn.Call(resetCtx) // Best-effort; ignore errors
-		cancel()
+		marked := inst.recycle
+		inst.mu.Unlock()
+		if marked {
+			r.replaceIfMarked(ctx, inst)
+		}
 	}()
 
 	ptrLen, werr := writeToMemory(inst.mod, data)
 	if werr != nil {
 		r.log.Error("plugin: write event payload", "name", inst.plugin.Name, "error", werr)
+		if recyclableCall(werr) {
+			inst.markRecycled()
+		}
 		return false, werr
 	}
 	topicPtrLen, werr := writeToMemory(inst.mod, []byte(topic))
 	if werr != nil {
 		r.log.Error("plugin: write topic", "name", inst.plugin.Name, "error", werr)
+		if recyclableCall(werr) {
+			inst.markRecycled()
+		}
 		return false, werr
 	}
 
 	callCtx, outcomes := withSendOutcomes(ctx)
 	callCtx, cancel := context.WithTimeout(callCtx, r.limits.MaxCallDuration)
-	_, _ = fn.Call(callCtx, topicPtrLen[0], topicPtrLen[1], ptrLen[0], ptrLen[1])
+	if _, callErr := fn.Call(callCtx, topicPtrLen[0], topicPtrLen[1], ptrLen[0], ptrLen[1]); callErr != nil && trapCall(callErr) {
+		inst.markRecycled()
+	}
 	cancel()
 	return outcomes.result()
 }

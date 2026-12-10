@@ -247,6 +247,9 @@ type PluginLimitsConfig struct {
 	// that may be proxied to a plugin route, and of an event payload
 	// dispatched to a plugin. 0 means "no limit".
 	MaxRequestBodyBytes int64
+	// RecycleAfterCalls retires a plugin instance after it has served this
+	// many calls (PLUGINS_RECYCLE_AFTER_CALLS). 0 disables the cap.
+	RecycleAfterCalls uint64
 }
 
 // JevConfig holds settings for the Jev decision-API client (platform/jev).

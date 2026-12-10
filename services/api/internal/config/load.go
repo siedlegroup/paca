@@ -129,6 +129,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: PLUGINS_MAX_REQUEST_BODY_BYTES: %w", err)
 	}
+	pluginRecycleAfterCalls, err := parseRecycleAfterCalls(env("PLUGINS_RECYCLE_AFTER_CALLS", ""))
+	if err != nil {
+		return nil, fmt.Errorf("config: PLUGINS_RECYCLE_AFTER_CALLS: %w", err)
+	}
 
 	adminUser, err := requireEnv("ADMIN_USERNAME")
 	if err != nil {
@@ -253,6 +257,7 @@ func Load() (*Config, error) {
 				MaxCallDuration:     pluginMaxCallDuration,
 				MaxMemoryPages:      pluginMaxMemoryPages,
 				MaxRequestBodyBytes: pluginMaxRequestBodyBytes,
+				RecycleAfterCalls:   pluginRecycleAfterCalls,
 			},
 		},
 		Jev: JevConfig{
@@ -319,6 +324,31 @@ func parseUint32(s string) (uint32, error) {
 		return 0, fmt.Errorf("invalid uint32 %q: %w", s, err)
 	}
 	return uint32(v), nil
+}
+
+// defaultRecycleAfterCalls must match pluginrt.defaultRecycleAfterCalls: an
+// unset PLUGINS_RECYCLE_AFTER_CALLS keeps the instance cap on by default.
+const defaultRecycleAfterCalls uint64 = 10000
+
+// parseRecycleAfterCalls parses PLUGINS_RECYCLE_AFTER_CALLS. "" yields the
+// default; "off" (any case), "0" and negatives disable the cap; a positive
+// integer sets it; anything else is an error.
+func parseRecycleAfterCalls(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return defaultRecycleAfterCalls, nil
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid call cap %q: %w", s, err)
+	}
+	if n <= 0 {
+		return 0, nil
+	}
+	return uint64(n), nil
 }
 
 func parseInt64(s string) (int64, error) {
