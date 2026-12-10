@@ -59,6 +59,39 @@ type ResourceLimits struct {
 	// MaxMemoryPages, so the worst-case memory of one plugin is
 	// MaxInstances × MaxMemoryPages × 64 KiB.  0 or 1 means one instance.
 	MaxInstances int
+	// RecycleAfterCalls retires a plugin instance after it has served this
+	// many calls, replacing it with a fresh instance of the same module on
+	// the next call. Publishing plugins may leak memory or degrade only with
+	// use; without a cap such an instance lives until the process restarts.
+	// 0 disables the cap.  A call that leaves an instance unusable retires it
+	// regardless of this value.
+	RecycleAfterCalls uint64
+}
+
+// defaultRecycleAfterCalls is the RecycleAfterCalls default: high enough that
+// a healthy instance is never replaced in practice, low enough that a slow
+// leak cannot outlive a normal deployment.
+const defaultRecycleAfterCalls uint64 = 10000
+
+// ParseRecycleAfterCalls parses PLUGINS_RECYCLE_AFTER_CALLS. "" yields the
+// default; "off" (any case), "0" and any negative number disable the cap; a
+// positive integer sets it; anything else is an error.
+func ParseRecycleAfterCalls(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return defaultRecycleAfterCalls, nil
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid call cap %q: %w", s, err)
+	}
+	if n <= 0 {
+		return 0, nil
+	}
+	return uint64(n), nil
 }
 
 // DefaultResourceLimits returns conservative defaults for plugin execution.
@@ -68,6 +101,7 @@ func DefaultResourceLimits() ResourceLimits {
 		MaxMemoryPages:      1024,            // 64 MiB
 		MaxRequestBodyBytes: 1 * 1024 * 1024, // 1 MiB — keep in sync with plugin-sdk-go's mallocBuffer size
 		MaxInstances:        4,
+		RecycleAfterCalls:   defaultRecycleAfterCalls,
 	}
 }
 
@@ -172,12 +206,105 @@ type pluginInstance struct {
 	// module once, so a lookup never touches an instance that may be closed or
 	// being replaced. nil for a hand-built instance (tests): mod is asked.
 	exports map[string]bool
-	// spawn builds a fresh, initialised instance to replace one wazero closed
-	// after terminating a call; nil for a hand-built instance (tests).
+	// spawn builds a fresh, initialised instance to replace one a call left
+	// unusable; nil for a hand-built instance (tests).
 	spawn  func() (api.Module, error)
 	modsMu sync.Mutex // guards mods against replace
 
+	// recycleAfter retires an instance after it has served that many calls
+	// (limits.RecycleAfterCalls); 0 disables the cap. callDuration bounds the
+	// Shutdown of a retired instance. log records replacements.
+	recycleAfter uint64
+	callDuration time.Duration
+	log          *slog.Logger
+
+	// calls is how many calls each pooled instance has served, and marked says
+	// why an instance must not serve another. They are keyed by module because
+	// the pool hands out modules; replace drops the retired module's entries,
+	// so neither map outlives the instance it describes. Guarded by stateMu: a
+	// slot is held by one caller at a time, but the maps are shared by every
+	// caller of the pool.
+	stateMu sync.Mutex
+	calls   map[api.Module]uint64
+	marked  map[api.Module]string
+
 	mu sync.Mutex // serialises calls into mod when pool is nil
+}
+
+// retireReason says why the instance m must not serve this call, or "" if it
+// can. Called with m's pool slot held, so the answer cannot change underneath
+// the caller: only the holder marks, replaces or records calls against m.
+func (inst *pluginInstance) retireReason(m api.Module) string {
+	if inst.pool == nil {
+		return "" // hand-built instance (tests): no pool, no cap, no replace
+	}
+	inst.stateMu.Lock()
+	reason, calls := inst.marked[m], inst.calls[m]
+	inst.stateMu.Unlock()
+	switch {
+	case reason != "":
+		return reason
+	case m.IsClosed():
+		return "module closed after a call overran its deadline or was cancelled"
+	case inst.recycleAfter > 0 && calls >= inst.recycleAfter:
+		return "call cap reached"
+	}
+	return ""
+}
+
+// markRetired records that m must not serve another call, and why. The failing
+// caller does not pay for the replacement: the next caller is served by a
+// fresh instance (acquire replaces a retired module before handing it out).
+// A no-op for a hand-built instance (tests), which has no pool to replace in.
+func (inst *pluginInstance) markRetired(m api.Module, reason string) {
+	if inst.pool == nil {
+		return
+	}
+	inst.stateMu.Lock()
+	defer inst.stateMu.Unlock()
+	if inst.marked == nil {
+		inst.marked = make(map[api.Module]string, len(inst.mods))
+	}
+	inst.marked[m] = reason
+}
+
+// recordCall counts a call served by m, for RecycleAfterCalls. Only counted
+// once the slot is released, so a call still in flight is never counted as
+// served.
+func (inst *pluginInstance) recordCall(m api.Module) {
+	if inst.pool == nil || inst.recycleAfter == 0 {
+		return
+	}
+	inst.stateMu.Lock()
+	defer inst.stateMu.Unlock()
+	if inst.calls == nil {
+		inst.calls = make(map[api.Module]uint64, len(inst.mods))
+	}
+	inst.calls[m]++
+}
+
+// retire shuts m down and closes it, best effort. The caller holds m's pool
+// slot and has already stopped handing it out, so no call is running inside it
+// — closing a module under a running call is a use-after-free.
+//
+// The Shutdown budget is deliberately short: this runs on the caller that is
+// recovering the plugin, and a guest that cannot serve a call is unlikely to
+// run a clean Shutdown either. It must not be able to delay the recovering call
+// by a whole MaxCallDuration.
+func (inst *pluginInstance) retire(m api.Module) {
+	if m.IsClosed() {
+		return // already closed by wazero; closing twice panics
+	}
+	budget := time.Second
+	if inst.callDuration > 0 && inst.callDuration < budget {
+		budget = inst.callDuration
+	}
+	if fn := m.ExportedFunction("Shutdown"); fn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		_, _ = fn.Call(ctx)
+		cancel()
+	}
+	_ = m.Close(context.Background())
 }
 
 // hasExport reports whether the plugin's module exports the named function.
@@ -215,36 +342,57 @@ func (inst *pluginInstance) acquire(ctx context.Context) (api.Module, func(), er
 		return nil, nil, fmt.Errorf("plugin %q not loaded", inst.plugin.Name)
 	default:
 	}
-	// A call that overran MaxCallDuration, or whose caller went away, was
-	// terminated by wazero (WithCloseOnContextDone), and that closes the whole
-	// module. Replace it with a fresh instance of the same compiled module
-	// before handing it out, so one runaway call costs one call, not a pool
-	// slot for good.
-	if m.IsClosed() && inst.spawn != nil {
+	// Replace a retired instance *before* handing it out, never by swapping a
+	// module out from under a call in flight (the slot we hold guarantees no
+	// call is running in it). An instance is retired when a call left it
+	// unusable (markRetired), when wazero closed it because a call overran
+	// MaxCallDuration or its caller went away (WithCloseOnContextDone), or when
+	// it has served its PLUGINS_RECYCLE_AFTER_CALLS calls. The call that hit
+	// the retire condition still fails — measured on PE-534, the call that
+	// traps answers IsClosed() false and only the next call reports it closed —
+	// but every call after this one is served by a healthy instance.
+	if reason := inst.retireReason(m); reason != "" && inst.spawn != nil {
 		fresh, err := inst.spawn()
 		if err != nil {
 			// Keep the slot (the next caller retries the replacement) rather
 			// than shrinking the pool until a reload.
 			inst.pool <- m
-			return nil, nil, fmt.Errorf("plugin %q: replacing a terminated instance: %w", inst.plugin.Name, err)
+			return nil, nil, fmt.Errorf("plugin %q: replacing an instance (%s): %w", inst.plugin.Name, reason, err)
 		}
-		inst.replace(m, fresh)
+		if inst.replace(m, fresh) {
+			inst.retire(m)
+		}
+		if inst.log != nil {
+			inst.log.Warn("plugin: instance replaced", "name", inst.plugin.Name, "reason", reason)
+		}
 		m = fresh
 	}
-	return m, func() { inst.pool <- m }, nil
+	return m, func() {
+		inst.recordCall(m)
+		inst.pool <- m
+	}, nil
 }
 
-// replace swaps a terminated instance for its replacement in mods, which
-// unload walks to shut every instance down.
-func (inst *pluginInstance) replace(old, fresh api.Module) {
+// replace swaps a retired instance for its replacement in mods, which unload
+// walks to shut every instance down, and forgets the retired module's state.
+// It reports whether old was in mods: the caller retires the module only if the
+// swap happened, so unload can never close it a second time.
+func (inst *pluginInstance) replace(old, fresh api.Module) bool {
+	swapped := false
 	inst.modsMu.Lock()
-	defer inst.modsMu.Unlock()
 	for i, m := range inst.mods {
 		if m == old {
 			inst.mods[i] = fresh
-			return
+			swapped = true
+			break
 		}
 	}
+	inst.modsMu.Unlock()
+	inst.stateMu.Lock()
+	delete(inst.calls, old)
+	delete(inst.marked, old)
+	inst.stateMu.Unlock()
+	return swapped
 }
 
 // instanceCount is how many WASM instances Load starts for p: the manifest's
@@ -504,14 +652,18 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 	inst := &pluginInstance{
 		plugin: p, mod: mods[0], rt: wasmRT, exports: exports,
 		mods: mods, pool: make(chan api.Module, n), done: make(chan struct{}),
+		recycleAfter: r.limits.RecycleAfterCalls,
+		callDuration: r.limits.MaxCallDuration,
+		log:          r.log,
+		calls:        make(map[api.Module]uint64, n),
+		marked:       make(map[api.Module]string, n),
 	}
 	inst.spawn = func() (api.Module, error) {
 		mod, err := spawn()
 		if err != nil {
-			r.log.Error("plugin: replacing terminated instance failed", "name", p.Name, "error", err)
+			r.log.Error("plugin: replacing an instance failed", "name", p.Name, "error", err)
 			return nil, err
 		}
-		r.log.Warn("plugin: replaced an instance closed after a call overran its deadline or was cancelled", "name", p.Name)
 		return mod, nil
 	}
 	for _, m := range mods {
@@ -625,6 +777,30 @@ func (r *Runtime) RunAction(ctx context.Context, pluginName string, payload []by
 	return r.callExport(ctx, pluginName, "RunAction", payload)
 }
 
+// recyclableCall reports whether err leaves the instance unusable.
+//
+// writeToMemory's malloc call is the only host→guest call that decides from
+// the plugin's own allocator state, and it is the one the reported failure came
+// from: `plugin "com.paca.github": write HandleRequest payload: plugin: malloc
+// failed: wasm error: unreachable`. Once that happens the module cannot serve
+// another call — either the trap closed it (later calls report `module closed
+// with exit_code(4)`) or its allocator state is gone — and ResetAllocator runs
+// inside the same dead module, so it cannot repair it. Everything else is
+// deliberately not recyclable here:
+//
+//   - a wazero memory-bounds failure ("memory write out of bounds") is
+//     repaired by the per-call ResetAllocator;
+//   - a call that ended because the deadline passed or the caller went away is
+//     not a trap: WithCloseOnContextDone closes that module, and acquire
+//     replaces a closed module whether or not it was marked;
+//   - the ErrPayloadTooLarge pre-check and "not exported" never reach a call.
+func recyclableCall(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "plugin: malloc failed")
+}
+
 // callExport is the shared dispatch used by HandleRequest, EvaluateCondition,
 // and RunAction: write payload into the plugin's linear memory, call the
 // named export with (ptr, len), decode its packed (ptr<<32)|len result, read
@@ -676,6 +852,13 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	// Write the request payload into the plugin's linear memory.
 	ptrLen, err := writeToMemory(mod, payload)
 	if err != nil {
+		// A trap in the plugin's own allocator leaves the instance unable to
+		// serve another call, and the deferred ResetAllocator below runs inside
+		// the same module, so it cannot repair it. Mark it: the next caller is
+		// served by a replacement (acquire).
+		if recyclableCall(err) {
+			inst.markRetired(mod, "unrecoverable call")
+		}
 		return nil, fmt.Errorf("plugin %q: write %s payload: %w", pluginName, exportName, err)
 	}
 
@@ -684,6 +867,11 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	cancel()
 
 	if callErr != nil {
+		// A guest trap does not always report the module closed on the call
+		// that traps it (PE-534's measurement: that call answers IsClosed()
+		// false), so do not rely on the module's own state to decide that the
+		// instance is still usable.
+		inst.markRetired(mod, "call failed")
 		return nil, fmt.Errorf("plugin %q: %s: %w", pluginName, exportName, callErr)
 	}
 	if len(results) < 1 {
@@ -796,11 +984,21 @@ func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic
 	ptrLen, werr := writeToMemory(mod, data)
 	if werr != nil {
 		r.log.Error("plugin: write event payload", "name", inst.plugin.Name, "error", werr)
+		if recyclableCall(werr) {
+			// Event delivery has no next caller to pay for the swap, but the
+			// mark is picked up by whoever acquires the slot next — including
+			// the very next delivery — so the poisoned instance never serves
+			// another call.
+			inst.markRetired(mod, "unrecoverable call")
+		}
 		return false, werr
 	}
 	topicPtrLen, werr := writeToMemory(mod, []byte(topic))
 	if werr != nil {
 		r.log.Error("plugin: write topic", "name", inst.plugin.Name, "error", werr)
+		if recyclableCall(werr) {
+			inst.markRetired(mod, "unrecoverable call")
+		}
 		return false, werr
 	}
 

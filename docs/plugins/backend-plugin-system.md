@@ -326,10 +326,11 @@ Limits are configurable via environment variables (see `services/api/.env.exampl
 
 | Variable | Default | Controls |
 |---|---|---|
-| `PLUGINS_MAX_CALL_DURATION` | `5s` | Max time for a single plugin function call |
+| `PLUGINS_MAX_CALL_DURATION` | `5s` | Max time for a single plugin function call. Enforced inside WASM: a call that overruns it is terminated and its instance replaced (see [Instance replacement](#instance-replacement)) |
 | `PLUGINS_MAX_MEMORY_PAGES` | `1024` (64 MiB) | Max WASM linear-memory pages per module instance |
 | `PLUGINS_MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | Max inbound HTTP request body / event payload size |
 | `PLUGINS_MAX_INSTANCES` | `4` | Max WASM instances per plugin, capping `backend.concurrency`; `1` turns concurrent plugin calls off |
+| `PLUGINS_RECYCLE_AFTER_CALLS` | `10000` | Calls an instance may serve before it is replaced; `off` or `0` disables the cap |
 
 ### Concurrent calls (`backend.concurrency`)
 
@@ -350,6 +351,27 @@ Opt in only if the plugin is safe to run as several copies:
 - **No reliance on call order.** Two calls into the plugin can now run at the same time. (With one instance the order was already not guaranteed: concurrent callers took the instance in no particular order.)
 
 Memory is budgeted per instance, so a plugin's worst case is `instances × PLUGINS_MAX_MEMORY_PAGES × 64 KiB`; size the API's memory limit for that.
+
+### Instance replacement
+
+An instance is replaced by a fresh one of the same compiled module — no store round trip, no reload of the plugin — when a call has left it unable to serve another, or when it has served its share of calls. The replacement is prepared before it is swapped in, and it happens between calls: the instance is never closed under a call that is still running.
+
+| Reason (`reason` in the log) | Trigger |
+|---|---|
+| `unrecoverable call` | A payload write failed in the plugin's own allocator — `plugin "…": write HandleRequest payload: plugin: malloc failed: wasm error: unreachable`. A trap there closes the module on the following call, and the per-call `ResetAllocator` runs inside the same dead module, so before replacement every later call on every route through the plugin failed identically until the API restarted. |
+| `call failed` | The exported function returned an error. A guest trap does not always report the module closed on the call that traps it, so the instance is retired rather than trusted. |
+| `module closed after a call overran its deadline or was cancelled` | `WithCloseOnContextDone` closed the module: the call overran `PLUGINS_MAX_CALL_DURATION`, or the caller went away. |
+| `call cap reached` | The instance served `PLUGINS_RECYCLE_AFTER_CALLS` calls. This is the slow-leak case: an instance that only degrades with use cannot outlive the process. |
+
+The call that hit the condition still returns its error — one failed call, not an outage — and the next caller is served by the replacement. Each replacement logs:
+
+```
+plugin: instance replaced name=com.paca.github reason="unrecoverable call"
+```
+
+so a recovering plugin is visible in the log instead of being inferred from a `503`. Alert on that line, and on `plugin execution error`, rather than on the request failures it prevents.
+
+Not a replacement trigger: a memory write rejected by wazero's own bounds check (the per-call reset repairs it), the request-body size pre-check and a missing export (neither reaches the plugin), and a lookup of an export — the export set is read once from the compiled module, not from an instance.
 
 ## Plugin Storage Location
 

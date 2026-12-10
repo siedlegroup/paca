@@ -250,6 +250,10 @@ type PluginLimitsConfig struct {
 	// MaxInstances caps the WASM instances per plugin that a manifest's
 	// backend.concurrency may request. 1 disables concurrent plugin calls.
 	MaxInstances int
+	// RecycleAfterCalls retires a plugin instance after it has served this
+	// many calls (PLUGINS_RECYCLE_AFTER_CALLS), so an instance that leaks or
+	// degrades only with use cannot outlive the process. 0 disables the cap.
+	RecycleAfterCalls uint64
 }
 
 // JevConfig holds settings for the Jev decision-API client (platform/jev).
