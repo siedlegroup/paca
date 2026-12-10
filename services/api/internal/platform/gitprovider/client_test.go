@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -160,5 +163,103 @@ func TestClient_DescribeIdentity(t *testing.T) {
 	d.status, d.resp = 404, `{"ok":false,"error":{"code":"not_found","message":"gone"}}`
 	if _, err := c.DescribeIdentity(context.Background(), DescribeIdentityRequest{}); !IsCode(err, CodeNotFound) {
 		t.Errorf("unknown identity is not_found: %v", err)
+	}
+}
+
+// exitErrorStub has the shape of wazero's sys.ExitError: an error carrying the
+// exit code a module closed or trapped with. The classifier matches the shape
+// (the method), not the runtime type, so this package never imports the runtime.
+type exitErrorStub struct{ code uint32 }
+
+func (e exitErrorStub) Error() string    { return fmt.Sprintf("module closed with exit_code(%d)", e.code) }
+func (e exitErrorStub) ExitCode() uint32 { return e.code }
+
+// TestClient_TransportFailureNamesItsShape pins the bounded classification: an
+// unavailable plugin keeps the fixed leading sentence and appends one fixed
+// phrase chosen from the error's shape, so a 503 says which kind of failure it
+// was instead of repeating one constant forever.
+func TestClient_TransportFailureNamesItsShape(t *testing.T) {
+	const prefix = "provider plugin is unavailable"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "call deadline overrun",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", context.DeadlineExceeded),
+			want: prefix + ": the plugin call exceeded its time limit",
+		},
+		{
+			name: "caller cancelled the call, so no timeout is claimed",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", context.Canceled),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+		{
+			name: "plugin trapped",
+			err:  errors.New("plugin \"p\": HandleRequest: wasm error: unreachable\nwasm stack trace:\n\tmalloc"),
+			want: prefix + ": the plugin stopped unexpectedly",
+		},
+		{
+			name: "module closed with an exit code",
+			err:  fmt.Errorf("plugin %q: HandleRequest: %w", "p", exitErrorStub{code: 2}),
+			want: prefix + ": the plugin stopped unexpectedly",
+		},
+		{
+			name: "plugin not loaded",
+			err:  errors.New(`plugin "p" not loaded`),
+			want: prefix + ": the plugin is not loaded",
+		},
+		{
+			name: "unknown transport failure",
+			err:  errors.New("connection reset by peer"),
+			want: prefix + ": the plugin call failed and the cause was not identified",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewClient(&fakeDoer{err: tc.err}, "p").Describe(context.Background())
+			var pe *Error
+			if !errors.As(err, &pe) {
+				t.Fatalf("want a provider error, got %v", err)
+			}
+			if !IsCode(err, CodeTransient) {
+				t.Errorf("the code must stay transient, got %s", pe.Code)
+			}
+			if pe.Message != tc.want {
+				t.Fatalf("message = %q, want %q", pe.Message, tc.want)
+			}
+			if !slices.Contains(allowedTransportMessages, pe.Message) {
+				t.Errorf("%q is not in the allow-list %q", pe.Message, allowedTransportMessages)
+			}
+		})
+	}
+}
+
+// TestClient_TransportFailureNeverPublishesTheErrorText feeds the classifier a
+// trap whose own text carries a filesystem path and a secret, and requires the
+// published message to stay inside the allow-list without either of them. This
+// is the invariant client_test.go's "no leak" case states in one line; here the
+// text is the kind the runtime actually produces.
+func TestClient_TransportFailureNeverPublishesTheErrorText(t *testing.T) {
+	const (
+		path   = "/root/.paca/plugins/com.paca.github/build/module.wasm"
+		secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	)
+	trapped := errors.New("plugin \"com.paca.github\": HandleRequest: wasm error: unreachable\n" +
+		"wasm stack trace:\n\tmalloc failed: wasm error: unreachable\n\topen " + path + " with token " + secret)
+
+	_, err := NewClient(&fakeDoer{err: trapped}, "com.paca.github").Describe(context.Background())
+	var pe *Error
+	if !errors.As(err, &pe) {
+		t.Fatalf("want a provider error, got %v", err)
+	}
+	if !slices.Contains(allowedTransportMessages, pe.Message) {
+		t.Fatalf("%q is not in the allow-list %q", pe.Message, allowedTransportMessages)
+	}
+	for _, leaked := range []string{path, secret, "module.wasm", "wasm stack trace"} {
+		if strings.Contains(pe.Message, leaked) {
+			t.Errorf("the message %q leaks %q", pe.Message, leaked)
+		}
 	}
 }
