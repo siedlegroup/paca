@@ -328,6 +328,39 @@ Limits are configurable via environment variables (see `services/api/.env.exampl
 | `PLUGINS_MAX_CALL_DURATION` | `5s` | Max time for a single plugin function call |
 | `PLUGINS_MAX_MEMORY_PAGES` | `1024` (64 MiB) | Max WASM linear-memory pages per module instance |
 | `PLUGINS_MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | Max inbound HTTP request body / event payload size |
+| `PLUGINS_RECYCLE_AFTER_CALLS` | `10000` | Calls an instance may serve before it is replaced (`off`/`0` disables) |
+
+### Instance recycling
+
+A plugin instance whose linear memory is exhausted cannot recover: writing a
+payload calls the plugin's own allocator, and a trap there (logged as
+`plugin "…": write HandleRequest payload: plugin: malloc failed: wasm error:
+unreachable`) closes the wazero module. The per-call `ResetAllocator` runs
+inside that dead module and fails too, so before recycling every later call on
+the instance failed identically — on every route through the plugin, git
+credentials included — until paca-api restarted.
+
+The runtime now replaces such an instance with a fresh one of the same module:
+
+- **Unrecoverable write.** A call whose payload write fails in the allocator
+  marks the instance; the **next** caller is served by a replacement. The
+  failing call itself still returns its error, and a replacement is prepared
+  before it is swapped in — if one cannot be created, the error is logged and
+  the current instance is kept, so callers fail on the original problem.
+- **Event delivery.** Has no next caller to pay for the swap, so it replaces
+  the instance itself after releasing the instance lock.
+- **Call cap.** `PLUGINS_RECYCLE_AFTER_CALLS` replaces an instance that has
+  served that many calls, for plugins that leak or degrade only with use.
+
+Deliberately *not* a recycle trigger: a memory write rejected by wazero's own
+bounds check (the per-call reset repairs it), a call deadline or cancellation
+(the runtime is built without `WithCloseOnContextDone`, so the module stays
+usable), and the request-body size pre-check, which never reaches the plugin.
+
+Each replacement logs `plugin: instance replaced` with a `reason`
+(`unrecoverable call` or `call cap reached`), so the operator can see a plugin
+being recovered instead of inferring it from a 503.
+
 
 ## Plugin Storage Location
 

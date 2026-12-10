@@ -304,6 +304,9 @@ func TestLoad_PluginLimits_Defaults(t *testing.T) {
 	if cfg.Plugins.Limits.MaxRequestBodyBytes != 1*1024*1024 {
 		t.Fatalf("expected default MaxRequestBodyBytes 1MiB, got %d", cfg.Plugins.Limits.MaxRequestBodyBytes)
 	}
+	if cfg.Plugins.Limits.RecycleAfterCalls != 10000 {
+		t.Fatalf("expected default RecycleAfterCalls 10000, got %d", cfg.Plugins.Limits.RecycleAfterCalls)
+	}
 }
 
 func TestLoad_PluginLimits_Custom(t *testing.T) {
@@ -311,6 +314,7 @@ func TestLoad_PluginLimits_Custom(t *testing.T) {
 	t.Setenv("PLUGINS_MAX_CALL_DURATION", "30s")
 	t.Setenv("PLUGINS_MAX_MEMORY_PAGES", "2048")
 	t.Setenv("PLUGINS_MAX_REQUEST_BODY_BYTES", "1048576")
+	t.Setenv("PLUGINS_RECYCLE_AFTER_CALLS", "500")
 
 	cfg, err := Load()
 	if err != nil {
@@ -324,6 +328,32 @@ func TestLoad_PluginLimits_Custom(t *testing.T) {
 	}
 	if cfg.Plugins.Limits.MaxRequestBodyBytes != 1048576 {
 		t.Fatalf("expected MaxRequestBodyBytes 1048576, got %d", cfg.Plugins.Limits.MaxRequestBodyBytes)
+	}
+	if cfg.Plugins.Limits.RecycleAfterCalls != 500 {
+		t.Fatalf("expected RecycleAfterCalls 500, got %d", cfg.Plugins.Limits.RecycleAfterCalls)
+	}
+}
+
+// TestLoad_PluginRecycleAfterCalls covers the cap's operator knob: "off" and
+// "0" disable it, an invalid value is rejected rather than silently meaning
+// "default".
+func TestLoad_PluginRecycleAfterCalls(t *testing.T) {
+	for _, v := range []string{"off", "OFF", "0", "-5"} {
+		setLoadDefaults(t)
+		t.Setenv("PLUGINS_RECYCLE_AFTER_CALLS", v)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("%q: unexpected error: %v", v, err)
+		}
+		if cfg.Plugins.Limits.RecycleAfterCalls != 0 {
+			t.Fatalf("%q: expected the cap to be disabled, got %d", v, cfg.Plugins.Limits.RecycleAfterCalls)
+		}
+	}
+
+	setLoadDefaults(t)
+	t.Setenv("PLUGINS_RECYCLE_AFTER_CALLS", "banana")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for invalid PLUGINS_RECYCLE_AFTER_CALLS")
 	}
 }
 
