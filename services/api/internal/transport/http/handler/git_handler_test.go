@@ -825,3 +825,45 @@ func TestProviderDetail_NeverCutsARuneInHalf(t *testing.T) {
 		})
 	}
 }
+
+func TestGitHandler_TransientProviderMessageIsAttached(t *testing.T) {
+	actor, project := uuid.New(), uuid.New().String()
+	fail := func(err error) *httptest.ResponseRecorder {
+		f := &fakeGitSvc{err: err}
+		return serveGit(t, f, "GET", "/projects/"+project+"/git/repositories", "", &actor)
+	}
+	details := func(rec *httptest.ResponseRecorder) map[string]string {
+		var env struct {
+			ErrorDetails map[string]string `json:"error_details"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		return env.ErrorDetails
+	}
+
+	// A trap inside the plugin: same status, code and fixed text as before,
+	// plus the text that says why — this is the only surviving trace of it.
+	trap := "write HandleRequest payload: plugin: malloc failed: wasm error: unreachable"
+	rec := fail(&gitprovider.Error{Code: gitprovider.CodeTransient, Message: trap})
+	if rec.Code != 503 || errCode(rec) != "GIT_PROVIDER_UNAVAILABLE" || details(rec)["provider_message"] != trap {
+		t.Fatalf("transient: %d %s", rec.Code, rec.Body)
+	}
+
+	// Secrets in the message stay masked, an overlong one is capped.
+	rec = fail(&gitprovider.Error{Code: gitprovider.CodeTransient, Message: "fetch failed token ghp_" + strings.Repeat("a", 30) + " " + strings.Repeat("x", 900)})
+	msg := details(rec)["provider_message"]
+	if strings.Contains(msg, "ghp_") || len([]rune(msg)) > 501 {
+		t.Fatalf("not redacted or capped: %q", msg)
+	}
+
+	// A message-less transient is unchanged: 503, no details.
+	rec = fail(&gitprovider.Error{Code: gitprovider.CodeTransient})
+	if rec.Code != 503 || errCode(rec) != "GIT_PROVIDER_UNAVAILABLE" || strings.Contains(rec.Body.String(), "error_details") {
+		t.Fatalf("message-less transient: %d %s", rec.Code, rec.Body)
+	}
+	// Not-a-provider failures keep their mapping and carry no provider text.
+	if rec := fail(gitdom.ErrProviderUnavailable); rec.Code != 503 || strings.Contains(rec.Body.String(), "error_details") {
+		t.Fatalf("sentinel: %d %s", rec.Code, rec.Body)
+	}
+}
