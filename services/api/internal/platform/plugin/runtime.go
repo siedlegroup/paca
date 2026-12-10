@@ -53,6 +53,11 @@ type ResourceLimits struct {
 	// would otherwise leave the plugin instance permanently unable to serve
 	// any further request.  0 means "no limit".
 	MaxRequestBodyBytes int64
+	// MaxInstances caps how many WASM instances a plugin may run at once
+	// (its manifest's backend.concurrency). Every instance can grow to
+	// MaxMemoryPages, so the worst-case memory of one plugin is
+	// MaxInstances × MaxMemoryPages × 64 KiB.  0 or 1 means one instance.
+	MaxInstances int
 }
 
 // DefaultResourceLimits returns conservative defaults for plugin execution.
@@ -61,6 +66,7 @@ func DefaultResourceLimits() ResourceLimits {
 		MaxCallDuration:     5 * time.Second,
 		MaxMemoryPages:      1024,            // 64 MiB
 		MaxRequestBodyBytes: 1 * 1024 * 1024, // 1 MiB — keep in sync with plugin-sdk-go's mallocBuffer size
+		MaxInstances:        4,
 	}
 }
 
@@ -141,12 +147,70 @@ type EventPublisher interface {
 	AppendFlat(ctx context.Context, stream string, fields map[string]any) error
 }
 
-// pluginInstance wraps a compiled wazero module for a single installed plugin.
+// pluginInstance wraps the wazero module instance(s) of a single installed
+// plugin.
+//
+// A plugin runs as one or more independent instances of the same compiled
+// module (see BackendManifest.Concurrency). A call into an instance is never
+// interleaved with another call into that instance — two concurrent malloc
+// calls would race on the plugin's bump-allocator cursor — so each call checks
+// one instance out of pool for its whole write+call+reset cycle, which also
+// covers the time the plugin spends waiting on paca.fetch. With one instance
+// this is exactly the old single-lock behaviour; with N, up to N calls run at
+// once and the rest wait, abandoning the wait when their context ends.
 type pluginInstance struct {
 	plugin plugindom.Plugin
-	mod    api.Module
+	mod    api.Module // the first instance; a stand-in for the module's exports
 	rt     wazero.Runtime
-	mu     sync.Mutex // serialises calls into the WASM module
+
+	pool chan api.Module // idle instances; nil for a hand-built instance (tests)
+	mods []api.Module    // every instance, for Shutdown and Close
+	done chan struct{}   // closed once the plugin is unloaded
+
+	mu sync.Mutex // serialises calls into mod when pool is nil
+}
+
+// acquire checks an idle instance out of the pool, waiting for one to be
+// released if all are busy. The wait ends early with ctx's error, so a caller
+// that has already given up (an HTTP client gone, a deadline passed) does not
+// keep queueing for an instance it would no longer use. The returned release
+// func must be called exactly once.
+func (inst *pluginInstance) acquire(ctx context.Context) (api.Module, func(), error) {
+	if inst.pool == nil {
+		inst.mu.Lock()
+		return inst.mod, inst.mu.Unlock, nil
+	}
+	var m api.Module
+	select {
+	case m = <-inst.pool:
+	case <-inst.done:
+		return nil, nil, fmt.Errorf("plugin %q not loaded", inst.plugin.Name)
+	case <-ctx.Done():
+		return nil, nil, fmt.Errorf("plugin %q: waiting for a free instance: %w", inst.plugin.Name, ctx.Err())
+	}
+	// select picks at random among ready cases, so a call can win an instance
+	// that an unload is about to drain; hand it straight back instead of
+	// starting work on a plugin that is going away.
+	select {
+	case <-inst.done:
+		inst.pool <- m
+		return nil, nil, fmt.Errorf("plugin %q not loaded", inst.plugin.Name)
+	default:
+	}
+	return m, func() { inst.pool <- m }, nil
+}
+
+// instanceCount is how many WASM instances Load starts for p: the manifest's
+// backend.concurrency, at least 1 and at most limits.MaxInstances.
+func instanceCount(p plugindom.Plugin, limits ResourceLimits) int {
+	n := 1
+	if p.Manifest.Backend != nil && p.Manifest.Backend.Concurrency > 1 {
+		n = p.Manifest.Backend.Concurrency
+	}
+	if limit := max(limits.MaxInstances, 1); n > limit {
+		n = limit
+	}
+	return n
 }
 
 // Runtime manages the lifecycle of all installed plugin WASM modules.
@@ -323,30 +387,53 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 	// For WASI reactor builds, _initialize must be called before exported
 	// functions (moduleConfig sets it as the start function, and also wires the
 	// real clock and a real random source).
-	mod, err := wasmRT.InstantiateModule(ctx, compiled, moduleConfig(p.Name))
-	if err != nil {
+	//
+	// Every instance of the module gets its own name (wazero refuses a second
+	// module of the same name in one runtime) and its own Init call. Host
+	// functions identify the plugin through their closure and the per-call
+	// context, never through the module name, so the suffix is invisible to
+	// them.
+	n := instanceCount(p, r.limits)
+	mods := make([]api.Module, 0, n)
+	fail := func(err error) error {
+		for _, m := range mods {
+			_ = m.Close(ctx)
+		}
 		_ = wasmRT.Close(ctx)
-		return fmt.Errorf("runtime load %q: instantiate: %w", p.Name, err)
+		return err
+	}
+	for i := 0; i < n; i++ {
+		name := p.Name
+		if i > 0 {
+			name = fmt.Sprintf("%s#%d", p.Name, i)
+		}
+		mod, err := wasmRT.InstantiateModule(ctx, compiled, moduleConfig(name))
+		if err != nil {
+			return fail(fmt.Errorf("runtime load %q: instantiate: %w", p.Name, err))
+		}
+		mods = append(mods, mod)
+
+		// Call Init if exported.
+		if fn := mod.ExportedFunction("Init"); fn != nil {
+			callCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
+			results, callErr := fn.Call(callCtx)
+			cancel()
+			if callErr != nil {
+				return fail(fmt.Errorf("runtime load %q: Init: %w", p.Name, callErr))
+			}
+			if len(results) > 0 && results[0] != 0 {
+				return fail(fmt.Errorf("runtime load %q: Init returned status %d", p.Name, results[0]))
+			}
+		}
 	}
 
-	// Call Init if exported.
-	if fn := mod.ExportedFunction("Init"); fn != nil {
-		callCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
-		results, callErr := fn.Call(callCtx)
-		cancel()
-		if callErr != nil {
-			_ = mod.Close(ctx)
-			_ = wasmRT.Close(ctx)
-			return fmt.Errorf("runtime load %q: Init: %w", p.Name, callErr)
-		}
-		if len(results) > 0 && results[0] != 0 {
-			_ = mod.Close(ctx)
-			_ = wasmRT.Close(ctx)
-			return fmt.Errorf("runtime load %q: Init returned status %d", p.Name, results[0])
-		}
+	inst := &pluginInstance{
+		plugin: p, mod: mods[0], rt: wasmRT,
+		mods: mods, pool: make(chan api.Module, n), done: make(chan struct{}),
 	}
-
-	inst := &pluginInstance{plugin: p, mod: mod, rt: wasmRT}
+	for _, m := range mods {
+		inst.pool <- m
+	}
 
 	r.mu.Lock()
 	if existing, ok := r.plugins[p.Name]; ok {
@@ -356,7 +443,7 @@ func (r *Runtime) Load(ctx context.Context, p plugindom.Plugin) error {
 	r.registerAutomationNodesLocked(p)
 	r.mu.Unlock()
 
-	r.log.Info("plugin loaded", "name", p.Name, "version", p.Version)
+	r.log.Info("plugin loaded", "name", p.Name, "version", p.Version, "instances", n)
 	return nil
 }
 
@@ -400,14 +487,29 @@ func (r *Runtime) Unload(ctx context.Context, name string) {
 }
 
 func (r *Runtime) unloadLocked(ctx context.Context, inst *pluginInstance) {
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
-	if fn := inst.mod.ExportedFunction("Shutdown"); fn != nil {
-		shutCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
-		_, _ = fn.Call(shutCtx)
-		cancel()
+	shutdown := func(m api.Module) {
+		if fn := m.ExportedFunction("Shutdown"); fn != nil {
+			shutCtx, cancel := context.WithTimeout(ctx, r.limits.MaxCallDuration)
+			_, _ = fn.Call(shutCtx)
+			cancel()
+		}
+		_ = m.Close(ctx)
 	}
-	_ = inst.mod.Close(ctx)
+	if inst.pool == nil {
+		inst.mu.Lock()
+		defer inst.mu.Unlock()
+		shutdown(inst.mod)
+		_ = inst.rt.Close(ctx)
+		return
+	}
+	// Refuse new calls (and wake callers waiting in acquire), then take every
+	// instance out of the pool before shutting it down, so an in-flight call
+	// finishes first (each call is bounded by MaxCallDuration) and no call can
+	// start on a closed module.
+	close(inst.done)
+	for range inst.mods {
+		shutdown(<-inst.pool)
+	}
 	_ = inst.rt.Close(ctx)
 }
 
@@ -456,18 +558,20 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 		return nil, fmt.Errorf("%w: plugin %q: %s payload of %d bytes exceeds limit of %d bytes", ErrPayloadTooLarge, pluginName, exportName, len(payload), maxBytes)
 	}
 
-	fn := inst.mod.ExportedFunction(exportName)
-	if fn == nil {
+	if inst.mod.ExportedFunction(exportName) == nil {
 		return nil, fmt.Errorf("plugin %q: %s not exported", pluginName, exportName)
 	}
 
-	// Hold the per-instance lock for the entire interaction, including the
-	// initial write. wazero module calls are not safe to interleave: two
-	// concurrent malloc calls into the same instance can race on the
-	// plugin's bump-allocator cursor the same way an oversized payload does
-	// below.
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
+	// Hold one instance for the entire interaction, including the initial
+	// write. wazero module calls are not safe to interleave: two concurrent
+	// malloc calls into the same instance can race on the plugin's
+	// bump-allocator cursor the same way an oversized payload does below.
+	mod, release, err := inst.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	fn := mod.ExportedFunction(exportName)
 
 	// Always give the plugin's allocator a chance to reset, even if a step
 	// below fails. A plugin's malloc export is a bump allocator with no
@@ -477,7 +581,7 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	// from the corrupted cursor and fails too, permanently "poisoning" the
 	// instance after a single oversized request.
 	defer func() {
-		resetFn := inst.mod.ExportedFunction("ResetAllocator")
+		resetFn := mod.ExportedFunction("ResetAllocator")
 		if resetFn == nil {
 			return
 		}
@@ -487,7 +591,7 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	}()
 
 	// Write the request payload into the plugin's linear memory.
-	ptrLen, err := writeToMemory(inst.mod, payload)
+	ptrLen, err := writeToMemory(mod, payload)
 	if err != nil {
 		return nil, fmt.Errorf("plugin %q: write %s payload: %w", pluginName, exportName, err)
 	}
@@ -506,7 +610,7 @@ func (r *Runtime) callExport(ctx context.Context, pluginName, exportName string,
 	combined := results[0]
 	outPtr := uint64(combined) >> 32
 	outLen := uint64(combined) & 0xFFFFFFFF
-	resp, readErr := readFromMemory(inst.mod, outPtr, outLen)
+	resp, readErr := readFromMemory(mod, outPtr, outLen)
 	if readErr != nil {
 		return nil, readErr
 	}
@@ -590,10 +694,15 @@ func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic
 		return false, fmt.Errorf("event payload of %d bytes exceeds the %d byte limit", len(data), maxBytes)
 	}
 
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
+	mod, release, aerr := inst.acquire(ctx)
+	if aerr != nil {
+		// Waiting ran out (retry can do better) or the plugin was unloaded.
+		return ctx.Err() != nil, aerr
+	}
+	defer release()
+	fn = mod.ExportedFunction("HandleEvent")
 	defer func() {
-		resetFn := inst.mod.ExportedFunction("ResetAllocator")
+		resetFn := mod.ExportedFunction("ResetAllocator")
 		if resetFn == nil {
 			return
 		}
@@ -602,12 +711,12 @@ func (r *Runtime) dispatchEvent(ctx context.Context, inst *pluginInstance, topic
 		cancel()
 	}()
 
-	ptrLen, werr := writeToMemory(inst.mod, data)
+	ptrLen, werr := writeToMemory(mod, data)
 	if werr != nil {
 		r.log.Error("plugin: write event payload", "name", inst.plugin.Name, "error", werr)
 		return false, werr
 	}
-	topicPtrLen, werr := writeToMemory(inst.mod, []byte(topic))
+	topicPtrLen, werr := writeToMemory(mod, []byte(topic))
 	if werr != nil {
 		r.log.Error("plugin: write topic", "name", inst.plugin.Name, "error", werr)
 		return false, werr
