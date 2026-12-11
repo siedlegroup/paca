@@ -366,13 +366,20 @@ func TestPool_UnloadDoesNotHoldTheRuntimeLockWhileDraining(t *testing.T) {
 	busy := fanOut(rt, 1)
 	g.waitStarted(t, 1)
 
+	inst := instanceFor(rt, fetchPluginName)
 	unloaded := make(chan struct{})
 	go func() {
 		rt.Unload(context.Background(), fetchPluginName)
 		close(unloaded)
 	}()
-	// Let Unload reach its drain; it now waits for the in-flight call.
-	time.Sleep(100 * time.Millisecond)
+	// Unload closes done right before it drains, and the drain cannot finish
+	// while the gated call is in flight: once done is closed, Unload is inside
+	// the drain (and, before this fix, still held r.mu there).
+	select {
+	case <-inst.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unload did not start draining")
+	}
 	select {
 	case <-unloaded:
 		t.Fatal("Unload returned while a call was still in flight")
